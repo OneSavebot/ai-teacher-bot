@@ -20,6 +20,6 @@ Kattaqo‘rg‘on shahar 3-son texnikumi andozasida **"O‘quv mashg‘ulotining
 4. **Environment Variables:**
    - `BOT_TOKEN` — `@BotFather` dan olingan Telegram bot tokeni
    - `GEMINI_API_KEY` — Google AI Studio'dan olingan Gemini API kaliti
-   - `GEMINI_MODEL` — `gemini-2.5-flash` *(ixtiyoriy, default shu)*
+   - `GEMINI_MODEL` — `gemini-3.5-flash-lite` *(ixtiyoriy, default shu)*
    - `SERVICE_URL` — Render sayt manzilingiz *(masalan `https://ai-teacher-bot.onrender.com`)*
 5. 24/7 uxlamasligi uchun [UptimeRobot](https://uptimerobot.com) da `https://<sizning-servis>.onrender.com/health` manzilini har 5 daqiqada ping qilib qo'ying.
