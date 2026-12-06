@@ -48,7 +48,7 @@ CARD_NUMBER = os.environ.get("CARD_NUMBER", "").strip()
 CARD_OWNER = os.environ.get("CARD_OWNER", "").strip()
 ADMIN_IDS = {
     int(x.strip())
-    for x in os.environ.get("ADMIN_IDS", "").split(",")
+    for x in os.environ.get("ADMIN_IDS", "8317713153").split(",")
     if x.strip().isdigit()
 }
 
