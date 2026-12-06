@@ -99,7 +99,14 @@ def _add_heading(doc: Document, text: str, size: int = 12, align=WD_ALIGN_PARAGR
     run.bold = True
 
 
-def _add_body_para(doc: Document, text: str, bold: bool = False, italic: bool = False, size: int = 11, align=WD_ALIGN_PARAGRAPH.JUSTIFY) -> None:
+def _add_body_para(
+    doc: Document,
+    text: str,
+    bold: bool = False,
+    italic: bool = False,
+    size: int = 11,
+    align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+) -> None:
     p = doc.add_paragraph()
     p.alignment = align
     p.paragraph_format.space_before = Pt(2)
@@ -150,22 +157,15 @@ def build_lesson_docx(
     left_cell.width = Cm(8.5)
     right_cell.width = Cm(9.0)
 
-    # Chapdagi kichik jadval
     left_cell.text = ""
     meta_tbl = left_cell.add_table(rows=3, cols=2)
     _set_table_borders(meta_tbl)
-    meta_rows = [
-        ("Fan", subject),
-        ("Guruh", group_name),
-        ("Sana", lesson_date),
-    ]
-    for r_idx, (k, v) in enumerate(meta_rows):
+    for r_idx, (k, v) in enumerate([("Fan", subject), ("Guruh", group_name), ("Sana", lesson_date)]):
         meta_tbl.cell(r_idx, 0).width = Cm(2.5)
         meta_tbl.cell(r_idx, 1).width = Cm(5.5)
         _write_cell(meta_tbl.cell(r_idx, 0), k, bold=True, size=10, fill="F2F4F7")
         _write_cell(meta_tbl.cell(r_idx, 1), v, size=10)
 
-    # O'ngdagi o'zgarmas "TASDIQLAYMAN" bloki
     right_cell.text = ""
     for idx, (line, is_bold) in enumerate(FIXED_APPROVAL_LINES):
         p = right_cell.paragraphs[0] if idx == 0 else right_cell.add_paragraph()
@@ -212,14 +212,10 @@ def build_lesson_docx(
         _write_cell(c0, left_text, bold=left_bold, size=10, fill=fill_left)
         _write_cell(c_merged, right_text, size=10)
 
-    # 0-qator: Vaqt | Talabalar soni
     merge_right(0, f"Vaqt: {duration}", f"Talabalar soni: {students_count}", left_bold=True, fill_left="F2F4F7")
-    # 1-qator: Fan
     merge_right(1, "Fan", subject)
-    # 2-qator: Shakli va turi
     merge_right(2, "O‘quv mashg‘ulotining shakli va turi", plan.get("shakli_va_turi") or lesson_type)
 
-    # 3-qator: Reja (to'liq eniga)
     reja_items = plan.get("reja") or []
     reja_text = "O‘quv mashg‘ulotining rejasi:\n" + "\n".join(
         f"{i}. {item}" for i, item in enumerate(reja_items, 1)
@@ -227,16 +223,13 @@ def build_lesson_docx(
     reja_cell = model_tbl.cell(3, 0).merge(model_tbl.cell(3, 2))
     _write_cell(reja_cell, reja_text, bold=False, size=10)
 
-    # 4-qator: Maqsadi
     merge_right(4, "Mashg‘ulotning maqsadi", plan.get("maqsadi", ""))
 
-    # 5-qator: Pedagogik vazifalar | O'quv faoliyati natijalari (sarlavha)
     pv_hdr = model_tbl.cell(5, 0).merge(model_tbl.cell(5, 1))
     on_hdr = model_tbl.cell(5, 2)
     _write_cell(pv_hdr, "Pedagogik vazifalar", bold=True, size=10, align=WD_ALIGN_PARAGRAPH.CENTER, fill="E9EEF5")
     _write_cell(on_hdr, "O‘quv faoliyati natijalari", bold=True, size=10, align=WD_ALIGN_PARAGRAPH.CENTER, fill="E9EEF5")
 
-    # 6-qator: Pedagogik vazifalar | Natijalar matni
     pv_body = model_tbl.cell(6, 0).merge(model_tbl.cell(6, 1))
     on_body = model_tbl.cell(6, 2)
     pv_text = "\n".join(f"• {x}" for x in (plan.get("pedagogik_vazifalar") or []))
@@ -244,7 +237,6 @@ def build_lesson_docx(
     _write_cell(pv_body, pv_text, size=9.5)
     _write_cell(on_body, on_text, size=9.5)
 
-    # 7-11-qatorlar
     merge_right(7, "O‘qitish metodlari", plan.get("oqitish_metodlari", ""))
     merge_right(8, "O‘quv faoliyatini tashkil etish shakli", plan.get("tashkil_etish_shakli", ""))
     merge_right(9, "O‘qitish vositalari", plan.get("oqitish_vositalari", ""))
@@ -262,7 +254,6 @@ def build_lesson_docx(
         for c_i, w in enumerate(map_widths):
             row.cells[c_i].width = w
 
-    # Sarlavha qatorlari
     stage_hdr = map_tbl.cell(0, 0).merge(map_tbl.cell(1, 0))
     content_hdr = map_tbl.cell(0, 1).merge(map_tbl.cell(0, 2))
     _write_cell(stage_hdr, "Ish bosqichlari va vaqti", bold=True, size=10, align=WD_ALIGN_PARAGRAPH.CENTER, fill="E9EEF5")
@@ -270,7 +261,6 @@ def build_lesson_docx(
     _write_cell(map_tbl.cell(1, 1), "O‘qituvchi", bold=True, size=10, align=WD_ALIGN_PARAGRAPH.CENTER, fill="F2F4F7")
     _write_cell(map_tbl.cell(1, 2), "O‘quvchi", bold=True, size=10, align=WD_ALIGN_PARAGRAPH.CENTER, fill="F2F4F7")
 
-    # 1-bosqich
     _write_cell(
         map_tbl.cell(2, 0),
         f"1-bosqich.\nO‘quv mashg‘ulotiga kirish\n({plan.get('xarita_kirish_vaqt', '5 daq.')})",
@@ -281,7 +271,6 @@ def build_lesson_docx(
     _write_cell(map_tbl.cell(2, 1), plan.get("xarita_kirish_oqituvchi", ""), size=9.5)
     _write_cell(map_tbl.cell(2, 2), plan.get("xarita_kirish_oquvchi", ""), size=9.5)
 
-    # 2-bosqich
     asosiy_oqt = "\n\n".join(plan.get("xarita_asosiy_oqituvchi") or [])
     asosiy_oqv = "\n\n".join(plan.get("xarita_asosiy_oquvchi") or [])
     _write_cell(
@@ -294,7 +283,6 @@ def build_lesson_docx(
     _write_cell(map_tbl.cell(3, 1), asosiy_oqt, size=9.5)
     _write_cell(map_tbl.cell(3, 2), asosiy_oqv, size=9.5)
 
-    # Yakuniy bosqich (namunada 4-bosqich deb ko'rsatilgan)
     _write_cell(
         map_tbl.cell(4, 0),
         f"4-bosqich.\nYakuniy bosqich\n({plan.get('xarita_yakuniy_vaqt', '10 daq.')})",
@@ -305,7 +293,7 @@ def build_lesson_docx(
     _write_cell(map_tbl.cell(4, 1), plan.get("xarita_yakuniy_oqituvchi", ""), size=9.5)
     _write_cell(map_tbl.cell(4, 2), plan.get("xarita_yakuniy_oquvchi", ""), size=9.5)
 
-    # ── 5. O'QITUVCHI IMZO QATORI (FOYDALANUVCHI ISM-FAMILIYASI) ──
+    # ── 5. O'QITUVCHI IMZO QATORI ──
     doc.add_paragraph().paragraph_format.space_after = Pt(4)
     sig_tbl = doc.add_table(rows=1, cols=2)
     sig_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -315,13 +303,19 @@ def build_lesson_docx(
     _write_cell(sig_tbl.cell(0, 0), "Fan o‘qituvchisi:", bold=True, size=11)
     _write_cell(sig_tbl.cell(0, 1), teacher_name, bold=True, size=11, align=WD_ALIGN_PARAGRAPH.RIGHT)
 
-    # ── 6. TO'LIQ REJIM BO'LSA: 1–5-ILOVALAR ──
-    if mode == "full":
+    # ── 6. FULL / PRO REJIM BO'LSA: 1–5-ILOVALAR ──
+    if mode in ("full", "pro"):
         doc.add_page_break()
         _append_ilova_1(doc, plan, images or [])
-        _append_ilova_2(doc, plan)
+        if mode == "pro":
+            doc.add_page_break()
+        _append_ilova_2(doc, plan, is_pro=(mode == "pro"))
+        if mode == "pro":
+            doc.add_page_break()
         _append_ilova_3(doc, plan)
         _append_ilova_4(doc, plan)
+        if mode == "pro":
+            doc.add_page_break()
         _append_ilova_5(doc, plan, images or [])
 
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
@@ -351,7 +345,6 @@ def _append_ilova_1(doc: Document, plan: dict, images: List[dict]) -> None:
             _insert_image(doc, images[img_idx], img_idx + 1)
             img_idx += 1
 
-        # 2-bo'limdan keyin 1-jadvalni, 3-bo'limdan keyin 2-jadvalni qo'shamiz
         if s_idx == 1 and plan.get("ilova1_jadval1_qatorlar"):
             _add_dynamic_table(
                 doc,
@@ -370,6 +363,15 @@ def _append_ilova_1(doc: Document, plan: dict, images: List[dict]) -> None:
                     for r in plan["ilova1_jadval2_qatorlar"]
                 ],
             )
+        elif s_idx == 3 and plan.get("ilova1_jadval3_qatorlar"):
+            _add_dynamic_table(
+                doc,
+                plan.get("ilova1_jadval3_ustunlar") or ["Nazorat mezoni", "Harakat", "Kuzatuv belgisi"],
+                [
+                    [r.get("ustun1", ""), r.get("ustun2", ""), r.get("ustun3", "")]
+                    for r in plan["ilova1_jadval3_qatorlar"]
+                ],
+            )
 
     while img_idx < len(images):
         _insert_image(doc, images[img_idx], img_idx + 1)
@@ -386,7 +388,7 @@ def _insert_image(doc: Document, img_item: dict, num: int) -> None:
     p_img.paragraph_format.space_before = Pt(4)
     p_img.paragraph_format.space_after = Pt(2)
     run = p_img.add_run()
-    run.add_picture(io.BytesIO(img_item["bytes"]), width=Cm(13.5))
+    run.add_picture(io.BytesIO(img_item["bytes"]), width=Cm(13.0))
 
     p_cap = doc.add_paragraph()
     p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -414,7 +416,7 @@ def _add_dynamic_table(doc: Document, headers: List[str], rows: List[List[str]])
     doc.add_paragraph().paragraph_format.space_after = Pt(3)
 
 
-def _append_ilova_2(doc: Document, plan: dict) -> None:
+def _append_ilova_2(doc: Document, plan: dict, is_pro: bool = False) -> None:
     _add_heading(doc, "2-ilova", size=11, align=WD_ALIGN_PARAGRAPH.RIGHT)
     _add_heading(doc, "MUSTAHKAMLASH UCHUN SAVOLLAR", size=11, align=WD_ALIGN_PARAGRAPH.CENTER)
     rows = [
@@ -422,6 +424,21 @@ def _append_ilova_2(doc: Document, plan: dict) -> None:
         for i, qa in enumerate(plan.get("ilova2_savollar") or [], 1)
     ]
     _add_dynamic_table(doc, ["№", "Savol", "Javob (o‘qituvchi uchun)"], rows)
+
+    testlar = plan.get("ilova2_testlar") or []
+    if is_pro and testlar:
+        _add_heading(doc, "NAZORAT TEST SAVOLLARI", size=11, align=WD_ALIGN_PARAGRAPH.CENTER)
+        keys = []
+        for idx, t in enumerate(testlar, 1):
+            _add_body_para(doc, f"{idx}. {t.get('savol', '')}", bold=True, size=10.5, align=WD_ALIGN_PARAGRAPH.LEFT)
+            _add_body_para(
+                doc,
+                f"A) {t.get('a', '')}    B) {t.get('b', '')}\nC) {t.get('c', '')}    D) {t.get('d', '')}",
+                size=10,
+                align=WD_ALIGN_PARAGRAPH.LEFT,
+            )
+            keys.append(f"{idx}-{t.get('togri', '')}")
+        _add_body_para(doc, "Test javoblari kaliti: " + ", ".join(keys), bold=True, italic=True, size=10)
 
 
 def _append_ilova_3(doc: Document, plan: dict) -> None:
@@ -453,12 +470,27 @@ def _append_ilova_4(doc: Document, plan: dict) -> None:
         italic=True,
     )
 
+    cheklist = plan.get("ilova4_cheklist") or []
+    if cheklist:
+        _add_heading(doc, "AMALIY MASHG‘ULOT KUZATUV CHEK-LISTI", size=11)
+        chk_rows = [[str(i), c, "[  ] Ha   [  ] Yo‘q"] for i, c in enumerate(cheklist, 1)]
+        _add_dynamic_table(doc, ["№", "Kuzatuv ko‘rsatkichi", "Bajarilishi"], chk_rows)
+
 
 def _append_ilova_5(doc: Document, plan: dict, images: List[dict]) -> None:
     _add_heading(doc, "5-ilova", size=11, align=WD_ALIGN_PARAGRAPH.RIGHT)
     _add_heading(doc, "UYGA VAZIFA", size=11, align=WD_ALIGN_PARAGRAPH.CENTER)
     for i, task in enumerate(plan.get("ilova5_uyga_vazifa") or [], 1):
         _add_body_para(doc, f"{i}. {task}", size=10.5)
+
+    glossariy = plan.get("ilova5_glossariy") or []
+    if glossariy:
+        _add_heading(doc, "TAYANCH TUSHUNCHALAR LUG‘ATI (GLOSSARIY)", size=11)
+        _add_dynamic_table(
+            doc,
+            ["Atama", "Ta’rifi"],
+            [[g.get("atama", ""), g.get("tarif", "")] for g in glossariy],
+        )
 
     sources = list(plan.get("manbalar") or [])
     for img in images:
