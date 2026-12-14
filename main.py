@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import html
 import logging
 import os
@@ -25,6 +26,7 @@ from aiogram.types import (
     PreCheckoutQuery,
     ReplyKeyboardMarkup,
 )
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 
 import db
 from ai_service import generate_lesson_plan
@@ -38,8 +40,10 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-SERVICE_URL = os.environ.get("SERVICE_URL", "").strip().rstrip("/")
+SERVICE_URL = (os.environ.get("SERVICE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 PORT = int(os.environ.get("PORT", "10000"))
+USE_WEBHOOK = os.environ.get("USE_WEBHOOK", "auto").strip().lower()
+SELF_PING = os.environ.get("SELF_PING", "0").strip() == "1"
 
 COST_SHORT = int(os.environ.get("COST_SHORT", "50"))
 COST_FULL = int(os.environ.get("COST_FULL", "100"))
@@ -1138,7 +1142,7 @@ async def regenerate_lesson(call: CallbackQuery) -> None:
 
 
 # ──────────────────────────────────────────
-#  RENDER WEB SERVER + POLLING
+#  RENDER WEB SERVER (WEBHOOK + POLLING FALLBACK)
 # ──────────────────────────────────────────
 async def _handle_root(_request):
     return web.Response(text="📚 AI Teacher Reja Bot (Kredit tizimi) — ishlayapti!")
@@ -1153,7 +1157,7 @@ async def _handle_ping(_request):
 
 
 async def _keep_alive_task():
-    if not SERVICE_URL:
+    if not SERVICE_URL or not SELF_PING:
         return
     await asyncio.sleep(60)
     async with aiohttp.ClientSession() as session:
@@ -1176,12 +1180,20 @@ async def main() -> None:
     dp = Dispatcher()
     dp.include_router(router)
 
-    await bot.delete_webhook(drop_pending_updates=True)
-
     app = web.Application()
     app.router.add_get("/", _handle_root)
     app.router.add_get("/health", _handle_health)
     app.router.add_get("/ping", _handle_ping)
+
+    use_webhook = USE_WEBHOOK in ("1", "true", "auto") and SERVICE_URL.startswith("https://")
+    webhook_secret = hashlib.sha256(BOT_TOKEN.encode("utf-8")).hexdigest()[:32]
+    if use_webhook:
+        SimpleRequestHandler(
+            dispatcher=dp,
+            bot=bot,
+            handle_in_background=True,
+            secret_token=webhook_secret,
+        ).register(app, path="/webhook")
 
     runner = web.AppRunner(app)
     await runner.setup()
@@ -1191,6 +1203,22 @@ async def main() -> None:
 
     ping_task = asyncio.create_task(_keep_alive_task())
     try:
+        if use_webhook:
+            try:
+                webhook_url = f"{SERVICE_URL}/webhook"
+                await bot.set_webhook(
+                    url=webhook_url,
+                    secret_token=webhook_secret,
+                    drop_pending_updates=True,
+                    allowed_updates=dp.resolve_used_update_types(),
+                )
+                logger.info(f"🔗 Webhook faollashtirildi: {webhook_url}")
+                await asyncio.Event().wait()
+                return
+            except Exception as e:
+                logger.warning(f"Webhook ulanmadi, polling ga o'tilmoqda: {e}")
+
+        await bot.delete_webhook(drop_pending_updates=True)
         logger.info("🤖 Bot polling boshlandi")
         await dp.start_polling(bot)
     finally:
