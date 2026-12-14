@@ -11,7 +11,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -41,8 +41,12 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 SERVICE_URL = os.environ.get("SERVICE_URL", "").strip().rstrip("/")
 PORT = int(os.environ.get("PORT", "10000"))
 
-PRO_PRICE_UZS = int(os.environ.get("PRO_PRICE_UZS", "45000"))
-PRO_DAYS = int(os.environ.get("PRO_DAYS", "30"))
+COST_SHORT = int(os.environ.get("COST_SHORT", "50"))
+COST_FULL = int(os.environ.get("COST_FULL", "100"))
+COST_PRO = int(os.environ.get("COST_PRO", "150"))
+DAILY_BONUS = int(os.environ.get("DAILY_BONUS", "25"))
+REFERRAL_BONUS = int(os.environ.get("REFERRAL_BONUS", "150"))
+
 PAYMENT_PROVIDER_TOKEN = os.environ.get("PAYMENT_PROVIDER_TOKEN", "").strip()
 CARD_NUMBER = os.environ.get("CARD_NUMBER", "").strip()
 CARD_OWNER = os.environ.get("CARD_OWNER", "").strip()
@@ -50,6 +54,18 @@ ADMIN_IDS = {
     int(x.strip())
     for x in os.environ.get("ADMIN_IDS", "8317713153").split(",")
     if x.strip().isdigit()
+}
+
+CREDIT_PACKS = {
+    "mini": {"credits": 500, "price_uzs": 10000, "label": "🥉 500 kredit — 10 000 so‘m"},
+    "popular": {"credits": 1200, "price_uzs": 20000, "label": "🥈 1 200 kredit — 20 000 so‘m (+20%)"},
+    "mega": {"credits": 3000, "price_uzs": 40000, "label": "🥇 3 000 kredit — 40 000 so‘m (Eng tejamkor)"},
+}
+
+MODE_COSTS = {
+    "short": COST_SHORT,
+    "full": COST_FULL,
+    "pro": COST_PRO,
 }
 
 TASHKENT_TZ = timezone(timedelta(hours=5))
@@ -75,11 +91,15 @@ class PaymentForm(StatesGroup):
     waiting_receipt = State()
 
 
+class PromoForm(StatesGroup):
+    waiting_code = State()
+
+
 def main_menu_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📝 Yangi dars ishlanmasi")],
-            [KeyboardButton(text="💎 PRO obuna (45 000 so‘m)")],
+            [KeyboardButton(text="💳 Kredit sotib olish"), KeyboardButton(text="🎁 Bonus & Referal")],
             [KeyboardButton(text="📚 Mening darslarim"), KeyboardButton(text="👤 Profilim")],
             [KeyboardButton(text="ℹ️ Yordam")],
         ],
@@ -108,80 +128,80 @@ def _safe_filename(text: str) -> str:
     return (clean or "dars_ishlanmasi")[:45]
 
 
-def _fmt_pro_status(user: dict) -> str:
-    if db.is_pro_active(user):
-        dt = db.parse_pro_until(user).astimezone(TASHKENT_TZ)
-        return f"💎 <b>PRO</b> (faol: {dt.strftime('%d.%m.%Y %H:%M')} gacha)"
-    rem = db.remaining_free_credits(user)
-    return f"🆓 <b>Bepul</b> (qolgan limit: {rem}/{db.FREE_LIMIT} ta)"
-
-
-def _pro_offer_kb() -> InlineKeyboardMarkup:
-    rows = []
-    if PAYMENT_PROVIDER_TOKEN:
-        rows.append([
-            InlineKeyboardButton(
-                text=f"💳 Payme / Click (Avtomatik — {PRO_PRICE_UZS:,} so‘m)".replace(",", " "),
-                callback_data="buy_pro:invoice",
-            )
-        ])
-    if CARD_NUMBER:
-        rows.append([
-            InlineKeyboardButton(
-                text=f"💳 Karta orqali to‘lash ({PRO_PRICE_UZS:,} so‘m)".replace(",", " "),
-                callback_data="buy_pro:card",
-            )
-        ])
-    if not rows:
-        rows.append([
-            InlineKeyboardButton(
-                text="📩 Admin bilan bog‘lanish / To‘lov ma’lumoti",
-                callback_data="buy_pro:no_gateway",
-            )
-        ])
+def _packs_keyboard() -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=p["label"], callback_data=f"pack:{pid}")]
+        for pid, p in CREDIT_PACKS.items()
+    ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _send_pro_offer(target_msg: Message, user: dict, prefix: str = "") -> None:
-    price_str = f"{PRO_PRICE_UZS:,}".replace(",", " ")
+async def _send_buy_credits_menu(target_msg: Message, user: dict, prefix: str = "") -> None:
+    bal = db.get_credits(user)
     text = (
         f"{prefix}"
-        f"💎 <b>PRO OBUNA — {price_str} so‘m / {PRO_DAYS} kun</b>\n\n"
-        f"• <b>10 list (10+ betlik)</b> mukammal Word (.docx) dars ishlanmalari\n"
-        f"• 6 ta chuqur bo‘lim, 3 ta jadval, 4 ta rasm (1-ilova)\n"
-        f"• 15 ta savol-javob + <b>10 ta test savoli</b> (2-ilova)\n"
-        f"• 5 ta guruh topshirig‘i, kuzatuv chek-listi va glossariy (3–5-ilovalar)\n"
-        f"• <b>Cheksiz</b> generatsiya va qayta yuklash\n\n"
-        f"📌 Hozirgi holatingiz: {_fmt_pro_status(user)}"
+        f"💳 <b>Kredit to‘ldirish</b>\n\n"
+        f"💰 Joriy balansingiz: <b>{bal} kredit</b>\n\n"
+        f"<b>Xizmat narxlari:</b>\n"
+        f"• ⚡ Qisqa ishlanma (xarita): <b>{COST_SHORT} kredit</b>\n"
+        f"• 📚 Standart (~5 list, 1–5-ilovalar): <b>{COST_FULL} kredit</b>\n"
+        f"• 💎 PRO (10 listlik + test + chek-list): <b>{COST_PRO} kredit</b>\n\n"
+        f"👇 Quyidagi arzon paketlardan birini tanlang:"
     )
-    await target_msg.answer(text, reply_markup=_pro_offer_kb())
+    await target_msg.answer(text, reply_markup=_packs_keyboard())
 
 
 # ──────────────────────────────────────────
 #  START, MYID VA PROFIL
 # ──────────────────────────────────────────
 @router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext) -> None:
+async def cmd_start(message: Message, command: CommandObject, state: FSMContext) -> None:
     await state.clear()
-    user = db.get_user(message.from_user.id)
-    if not user or not user.get("full_name"):
-        db.upsert_user(message.from_user.id)
+    existing = db.get_user(message.from_user.id)
+
+    ref_awarded_to = None
+    if existing is None:
+        ref_id = None
+        arg = (command.args or "").strip()
+        if arg.startswith("ref_") and arg[4:].isdigit():
+            cand = int(arg[4:])
+            if cand != message.from_user.id and db.get_user(cand) is not None:
+                ref_id = cand
+
+        existing = db.upsert_user(message.from_user.id, referred_by=ref_id)
+        if ref_id is not None:
+            new_ref_bal = db.add_credits(ref_id, REFERRAL_BONUS)
+            ref_awarded_to = (ref_id, new_ref_bal)
+
+    if ref_awarded_to:
+        rid, rbal = ref_awarded_to
+        try:
+            await message.bot.send_message(
+                rid,
+                f"🎉 Taklif qilgan do‘stingiz botga qo‘shildi!\n"
+                f"Sizga <b>+{REFERRAL_BONUS} kredit</b> berildi. Yangi balans: <b>{rbal} kredit</b>.",
+            )
+        except Exception:
+            pass
+
+    if not existing.get("full_name"):
         await state.set_state(ProfileForm.waiting_name)
         await message.answer(
             "👋 <b>Assalomu alaykum!</b>\n\n"
             "Men texnikum andozasida <b>“O‘quv mashg‘ulotining o‘qitish texnologiyasi”</b> "
             "(Texnologik model, xarita va 1–5-ilovalar) ni tayyor <b>Word (.docx)</b> fayl qilib beraman.\n\n"
-            "🎁 Sizda <b>2 ta bepul</b> dars ishlanmasi yaratish imkoniyati bor.\n"
-            "💎 <b>PRO obuna (45 000 so‘m/oy):</b> cheksiz va to‘liq <b>10 listlik</b> ishlanmalar!\n\n"
+            f"🎁 Sizga boshlanishiga <b>{db.WELCOME_CREDITS} ta bepul kredit</b> berildi!\n"
+            f"• ⚡ Qisqa: {COST_SHORT} | 📚 Standart: {COST_FULL} | 💎 PRO (10 list): {COST_PRO} kredit\n\n"
             "✍️ Boshlash uchun hujjat oxiriga qo‘yiladigan <b>Ism-Familiyangizni</b> kiriting\n"
             "<i>(Masalan: Shavkatov Y.Sh)</i>:",
             reply_markup=cancel_kb(),
         )
         return
 
+    bal = db.get_credits(existing)
     await message.answer(
-        f"👋 Xush kelibsiz, <b>{html.escape(user['full_name'])}</b>!\n"
-        f"Tarif: {_fmt_pro_status(user)}\n\n"
+        f"👋 Xush kelibsiz, <b>{html.escape(existing['full_name'])}</b>!\n"
+        f"💰 Balansingiz: <b>{bal} kredit</b>\n\n"
         "Kerakli bo‘limni tanlang:",
         reply_markup=main_menu_kb(),
     )
@@ -205,10 +225,11 @@ async def save_profile_name(message: Message, state: FSMContext) -> None:
     if len(name) < 3:
         await message.answer("Iltimos, to‘g‘ri ism-familiya kiriting (masalan: <code>Shavkatov Y.Sh</code>):")
         return
-    db.upsert_user(message.from_user.id, full_name=name)
+    user = db.upsert_user(message.from_user.id, full_name=name)
     await state.clear()
     await message.answer(
-        f"✅ Saqlandi! Endi barcha hujjatlarda <b>Fan o‘qituvchisi: {html.escape(name)}</b> ko‘rinadi.\n\n"
+        f"✅ Saqlandi! Endi barcha hujjatlarda <b>Fan o‘qituvchisi: {html.escape(name)}</b> ko‘rinadi.\n"
+        f"💰 Balansingiz: <b>{db.get_credits(user)} kredit</b>\n\n"
         "Yangi dars ishlanmasi yaratish uchun <b>📝 Yangi dars ishlanmasi</b> tugmasini bosing.",
         reply_markup=main_menu_kb(),
     )
@@ -248,6 +269,7 @@ async def show_profile(message: Message, state: FSMContext) -> None:
             [InlineKeyboardButton(text="✏️ Ism-familiyani o‘zgartirish", callback_data="prof:name")],
             [InlineKeyboardButton(text="📘 Odatiy fanni o‘zgartirish", callback_data="prof:subj")],
             [InlineKeyboardButton(text="👥 Talabalar sonini o‘zgartirish", callback_data="prof:stud")],
+            [InlineKeyboardButton(text="💳 Kredit to‘ldirish", callback_data="open:buy")],
         ]
     )
     await message.answer(
@@ -255,7 +277,7 @@ async def show_profile(message: Message, state: FSMContext) -> None:
         f"• <b>Ism-familiya:</b> {html.escape(user.get('full_name') or 'kiritilmagan')}\n"
         f"• <b>Odatiy fan:</b> {html.escape(user.get('default_subject') or 'kiritilmagan')}\n"
         f"• <b>Talabalar soni:</b> {user.get('default_students', 16)}\n"
-        f"• <b>Tarif:</b> {_fmt_pro_status(user)}\n"
+        f"• <b>Balans:</b> <b>{db.get_credits(user)} kredit</b>\n"
         "• <b>Tasdiqlovchi:</b> A.Sadullayev <i>(o‘zgarmas)</i>",
         reply_markup=kb,
     )
@@ -276,46 +298,164 @@ async def profile_edit_cb(call: CallbackQuery, state: FSMContext) -> None:
         await call.message.answer("👥 Talabalar sonini kiriting (masalan: 16):", reply_markup=cancel_kb())
 
 
+@router.callback_query(F.data == "open:buy")
+async def open_buy_cb(call: CallbackQuery) -> None:
+    await call.answer()
+    user = db.get_user(call.from_user.id) or db.upsert_user(call.from_user.id)
+    await _send_buy_credits_menu(call.message, user)
+
+
 @router.message(F.text == "ℹ️ Yordam")
 async def show_help(message: Message) -> None:
     await message.answer(
         "ℹ️ <b>Botdan foydalanish qo‘llanmasi</b>\n\n"
-        f"1. Yangi foydalanuvchilar <b>{db.FREE_LIMIT} ta bepul</b> dars ishlanmasini (~5 list) yarata oladi.\n"
-        f"2. <b>💎 PRO obuna</b> ({PRO_PRICE_UZS:,} so‘m/oy) — cheksiz va <b>10 listlik</b> to‘liq ishlanmalar (10 ta test, chek-list, glossariy va 4 ta rasm bilan).\n"
-        "3. <b>👤 Profilim</b> bo‘limida ism-familiyangizni saqlang — u hujjat oxiriga avtomatik yoziladi.\n"
-        "4. <b>📚 Mening darslarim</b> orqali oldingi darslarni istalgan payt qayta yuklab olishingiz mumkin.".replace(",", " "),
+        f"1. Har bir yangi foydalanuvchi <b>{db.WELCOME_CREDITS} bepul kredit</b> oladi.\n"
+        f"2. Narxlar: ⚡ Qisqa — <b>{COST_SHORT}</b>, 📚 Standart (~5 list) — <b>{COST_FULL}</b>, "
+        f"💎 PRO (10 listlik + test + chek-list) — <b>{COST_PRO}</b> kredit.\n"
+        "3. <b>📚 Mening darslarim</b> orqali oldingi tayyor fayllarni <b>bepul (0 kredit)</b> qayta yuklaysiz.\n"
+        f"4. <b>🎁 Bonus & Referal</b> bo‘limidan har kuni +{DAILY_BONUS} kredit va har bir taklif qilingan do‘stingiz uchun +{REFERRAL_BONUS} kredit olishingiz mumkin.",
         reply_markup=main_menu_kb(),
     )
 
 
 # ──────────────────────────────────────────
-#  PRO OBUNA VA AVTOMATIK TO'LOVLAR
+#  BONUS, REFERAL VA PROMOKODLAR
 # ──────────────────────────────────────────
-@router.message(F.text.startswith("💎 PRO obuna"))
-async def show_pro_menu(message: Message, state: FSMContext) -> None:
+@router.message(F.text == "🎁 Bonus & Referal")
+async def show_bonus_menu(message: Message, state: FSMContext) -> None:
     await state.clear()
     user = db.get_user(message.from_user.id) or db.upsert_user(message.from_user.id)
-    await _send_pro_offer(message, user)
+    me = await message.bot.get_me()
+    ref_link = f"https://t.me/{me.username}?start=ref_{message.from_user.id}"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🎁 Kunlik bonus olish (+{DAILY_BONUS} kredit)", callback_data="bonus:daily")],
+            [InlineKeyboardButton(text="🎟 Promokod kiritish", callback_data="bonus:promo")],
+            [InlineKeyboardButton(text="💳 Kredit sotib olish", callback_data="open:buy")],
+        ]
+    )
+    await message.answer(
+        f"🎁 <b>Bepul kredit olish usullari</b>\n\n"
+        f"💰 Joriy balansingiz: <b>{db.get_credits(user)} kredit</b>\n\n"
+        f"1️⃣ <b>Kunlik bonus:</b> Har 24 soatda <b>+{DAILY_BONUS} kredit</b>\n"
+        f"2️⃣ <b>Do‘st taklif qilish:</b> Har bir yangi hamkasbingiz uchun <b>+{REFERRAL_BONUS} kredit</b>!\n\n"
+        f"🔗 <b>Sizning taklif havolangiz:</b>\n<code>{ref_link}</code>",
+        reply_markup=kb,
+    )
 
 
-@router.callback_query(F.data == "buy_pro:invoice")
-async def buy_pro_invoice(call: CallbackQuery) -> None:
+@router.callback_query(F.data == "bonus:daily")
+async def claim_daily_cb(call: CallbackQuery) -> None:
+    ok, bal, wait_str = db.claim_daily_bonus(call.from_user.id, DAILY_BONUS)
+    if ok:
+        await call.answer(f"+{DAILY_BONUS} kredit berildi!", show_alert=True)
+        await call.message.answer(
+            f"🎉 Tabriklaymiz! Kunlik <b>+{DAILY_BONUS} kredit</b> qo‘shildi.\n"
+            f"💰 Yangi balans: <b>{bal} kredit</b>."
+        )
+    else:
+        await call.answer(f"Keyingi bonusga {wait_str} qoldi.", show_alert=True)
+
+
+@router.callback_query(F.data == "bonus:promo")
+async def promo_ask_cb(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
-    if not PAYMENT_PROVIDER_TOKEN:
-        await call.message.answer("❌ Payme/Click tokeni hozircha sozlanmagan.")
+    await state.set_state(PromoForm.waiting_code)
+    await call.message.answer("🎟 Promokodni kiriting:", reply_markup=cancel_kb())
+
+
+@router.message(PromoForm.waiting_code)
+async def promo_redeem_text(message: Message, state: FSMContext) -> None:
+    ok, msg_text, _ = db.redeem_promocode(message.from_user.id, message.text or "")
+    await state.clear()
+    user = db.get_user(message.from_user.id) or {}
+    await message.answer(
+        f"{msg_text}\n💰 Balans: <b>{db.get_credits(user)} kredit</b>",
+        reply_markup=main_menu_kb(),
+    )
+
+
+@router.message(Command("promo"))
+async def cmd_promo(message: Message, command: CommandObject) -> None:
+    code = (command.args or "").strip()
+    if not code:
+        await message.answer("Format: <code>/promo KOD</code>")
         return
+    _, msg_text, _ = db.redeem_promocode(message.from_user.id, code)
+    user = db.get_user(message.from_user.id) or {}
+    await message.answer(f"{msg_text}\n💰 Balans: <b>{db.get_credits(user)} kredit</b>")
+
+
+# ──────────────────────────────────────────
+#  KREDIT SOTIB OLISH VA TO'LOVLAR
+# ──────────────────────────────────────────
+@router.message(F.text == "💳 Kredit sotib olish")
+async def show_buy_menu(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    user = db.get_user(message.from_user.id) or db.upsert_user(message.from_user.id)
+    await _send_buy_credits_menu(message, user)
+
+
+@router.callback_query(F.data.startswith("pack:"))
+async def select_pack_cb(call: CallbackQuery) -> None:
+    pack_id = call.data.split(":", 1)[1]
+    pack = CREDIT_PACKS.get(pack_id)
+    if not pack:
+        await call.answer("Paket topilmadi.", show_alert=True)
+        return
+    await call.answer()
+
+    rows = []
+    if PAYMENT_PROVIDER_TOKEN:
+        rows.append([
+            InlineKeyboardButton(
+                text="💳 Payme / Click (Avtomatik to‘lov)",
+                callback_data=f"pay_inv:{pack_id}",
+            )
+        ])
+    if CARD_NUMBER:
+        rows.append([
+            InlineKeyboardButton(
+                text="💳 Karta orqali chek yuborish",
+                callback_data=f"pay_card:{pack_id}",
+            )
+        ])
+    if not rows:
+        rows.append([
+            InlineKeyboardButton(
+                text="ℹ️ To‘lov ma’lumoti",
+                callback_data="pay_none",
+            )
+        ])
+
+    price_str = f"{pack['price_uzs']:,}".replace(",", " ")
+    await call.message.answer(
+        f"📦 <b>Tanlangan paket:</b> {pack['credits']} kredit\n"
+        f"💰 <b>Narxi:</b> {price_str} so‘m\n\n"
+        "To‘lov usulini tanlang:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@router.callback_query(F.data.startswith("pay_inv:"))
+async def pay_pack_invoice(call: CallbackQuery) -> None:
+    pack_id = call.data.split(":", 1)[1]
+    pack = CREDIT_PACKS.get(pack_id)
+    if not pack or not PAYMENT_PROVIDER_TOKEN:
+        await call.answer("To‘lov tizimi sozlanmagan.", show_alert=True)
+        return
+    await call.answer()
+
     await call.bot.send_invoice(
         chat_id=call.from_user.id,
-        title=f"AI Teacher Bot — PRO ({PRO_DAYS} kun)",
-        description=(
-            f"Cheksiz 10 listlik Word (.docx) dars ishlanmalari, "
-            f"10 ta test savoli, chek-list va glossariy ({PRO_DAYS} kunlik obuna)."
-        ),
-        payload=f"pro:{call.from_user.id}:{PRO_DAYS}",
+        title=f"{pack['credits']} kredit paketi",
+        description=f"AI Teacher Bot hisobiga {pack['credits']} ta kredit to‘ldirish.",
+        payload=f"pack:{pack_id}:{call.from_user.id}",
         provider_token=PAYMENT_PROVIDER_TOKEN,
         currency="UZS",
-        prices=[LabeledPrice(label=f"PRO obuna ({PRO_DAYS} kun)", amount=PRO_PRICE_UZS * 100)],
-        start_parameter="pro_sub",
+        prices=[LabeledPrice(label=f"{pack['credits']} kredit", amount=pack["price_uzs"] * 100)],
+        start_parameter=f"pack_{pack_id}",
     )
 
 
@@ -327,87 +467,102 @@ async def process_pre_checkout(pre_checkout_q: PreCheckoutQuery) -> None:
 @router.message(F.successful_payment)
 async def process_successful_payment(message: Message) -> None:
     sp = message.successful_payment
-    charge_id = sp.telegram_payment_charge_id or ""
+    payload = sp.invoice_payload or ""
+    credits_to_add = 0
+    if payload.startswith("pack:"):
+        parts = payload.split(":")
+        pack = CREDIT_PACKS.get(parts[1]) if len(parts) >= 2 else None
+        if pack:
+            credits_to_add = pack["credits"]
+
+    if credits_to_add <= 0:
+        credits_to_add = max(100, (sp.total_amount // 100) // 20)
+
     db.create_payment(
         user_id=message.from_user.id,
         amount_uzs=sp.total_amount // 100,
+        credits_amount=credits_to_add,
         provider="telegram_pay",
         status="paid",
-        external_id=charge_id,
+        external_id=sp.telegram_payment_charge_id or "",
     )
-    new_end = db.grant_pro(message.from_user.id, days=PRO_DAYS)
-    end_str = new_end.astimezone(TASHKENT_TZ).strftime("%d.%m.%Y %H:%M")
+    new_bal = db.add_credits(message.from_user.id, credits_to_add)
 
     await message.answer(
         f"🎉 <b>To‘lov muvaffaqiyatli qabul qilindi!</b>\n\n"
-        f"💎 <b>PRO obunangiz</b> <b>{end_str}</b> gacha avtomatik faollashtirildi.\n"
-        f"Endi cheksiz <b>10 listlik</b> dars ishlanmalarini yaratishingiz mumkin!",
+        f"➕ Hisobingizga <b>+{credits_to_add} kredit</b> qo‘shildi.\n"
+        f"💰 Yangi balans: <b>{new_bal} kredit</b>",
         reply_markup=main_menu_kb(),
     )
     for admin_id in ADMIN_IDS:
         try:
             await message.bot.send_message(
                 admin_id,
-                f"💰 <b>Yangi avtomatik to‘lov!</b>\n"
+                f"💰 <b>Avtomatik kredit xaridi!</b>\n"
                 f"User: <code>{message.from_user.id}</code>\n"
-                f"Summa: {sp.total_amount // 100:,} {sp.currency}".replace(",", " "),
+                f"Paket: +{credits_to_add} kredit ({sp.total_amount // 100:,} {sp.currency})".replace(",", " "),
             )
         except Exception:
             pass
 
 
-@router.callback_query(F.data == "buy_pro:card")
-async def buy_pro_card(call: CallbackQuery, state: FSMContext) -> None:
-    await call.answer()
-    if not CARD_NUMBER:
-        await call.message.answer("❌ Karta ma’lumotlari kiritilmagan.")
+@router.callback_query(F.data.startswith("pay_card:"))
+async def pay_pack_card(call: CallbackQuery, state: FSMContext) -> None:
+    pack_id = call.data.split(":", 1)[1]
+    pack = CREDIT_PACKS.get(pack_id)
+    if not pack or not CARD_NUMBER:
+        await call.answer("Karta ma’lumotlari kiritilmagan.", show_alert=True)
         return
+    await call.answer()
     await state.set_state(PaymentForm.waiting_receipt)
-    price_str = f"{PRO_PRICE_UZS:,}".replace(",", " ")
+    await state.update_data(pack_id=pack_id)
+
+    price_str = f"{pack['price_uzs']:,}".replace(",", " ")
     owner_line = f"\n👤 Egasi: <b>{html.escape(CARD_OWNER)}</b>" if CARD_OWNER else ""
     await call.message.answer(
-        f"💳 <b>Karta orqali to‘lov</b>\n\n"
+        f"💳 <b>Karta orqali to‘lov ({pack['credits']} kredit)</b>\n\n"
         f"Summa: <b>{price_str} so‘m</b>\n"
         f"Karta raqami: <code>{html.escape(CARD_NUMBER)}</code>"
         f"{owner_line}\n\n"
-        "📸 To‘lovni amalga oshirib, <b>chek rasmini (skrinshotini)</b> shu yerga yuboring:",
+        "📸 To‘lov cheki rasmini (skrinshotini) shu yerga yuboring:",
         reply_markup=cancel_kb(),
     )
 
 
-@router.callback_query(F.data == "buy_pro:no_gateway")
-async def buy_pro_no_gateway(call: CallbackQuery) -> None:
+@router.callback_query(F.data == "pay_none")
+async def pay_none_cb(call: CallbackQuery) -> None:
     await call.answer()
     await call.message.answer(
-        "ℹ️ To‘lov tizimi (`PAYMENT_PROVIDER_TOKEN` yoki `CARD_NUMBER`) hozircha admin tomonidan ulanmoqda.\n"
+        "ℹ️ To‘lov usuli hozircha ulanmoqda. Admin bilan bog‘laning.\n"
         f"Sizning ID raqamingiz: <code>{call.from_user.id}</code>"
     )
 
 
 @router.message(PaymentForm.waiting_receipt, F.photo | F.document)
 async def handle_receipt_upload(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
     await state.clear()
+    pack = CREDIT_PACKS.get(data.get("pack_id", "mini")) or CREDIT_PACKS["mini"]
+
     file_id = message.photo[-1].file_id if message.photo else message.document.file_id
     pay_id = db.create_payment(
         user_id=message.from_user.id,
-        amount_uzs=PRO_PRICE_UZS,
+        amount_uzs=pack["price_uzs"],
+        credits_amount=pack["credits"],
         provider="card_receipt",
         status="pending",
         external_id=file_id,
     )
 
     if not ADMIN_IDS:
-        await message.answer(
-            "✅ Chekingiz saqlandi, lekin admin ID sozlanmagan. Admin bilan bog‘laning.",
-            reply_markup=main_menu_kb(),
-        )
+        await message.answer("✅ Chekingiz saqlandi, admin bilan bog‘laning.", reply_markup=main_menu_kb())
         return
 
     user = db.get_user(message.from_user.id) or {}
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text=f"✅ {PRO_DAYS} kun PRO berish", callback_data=f"adm_pay:ok:{pay_id}"),
+                InlineKeyboardButton(text=f"✅ +{pack['credits']} kredit berish", callback_data=f"adm_pay:ok:{pay_id}"),
                 InlineKeyboardButton(text="❌ Rad etish", callback_data=f"adm_pay:no:{pay_id}"),
             ]
         ]
@@ -416,7 +571,8 @@ async def handle_receipt_upload(message: Message, state: FSMContext) -> None:
         f"🧾 <b>Yangi to‘lov cheki (#{pay_id})</b>\n"
         f"👤 Foydalanuvchi: {html.escape(user.get('full_name') or message.from_user.full_name)}\n"
         f"🆔 ID: <code>{message.from_user.id}</code>\n"
-        f"💰 Summa: {PRO_PRICE_UZS:,} so‘m".replace(",", " ")
+        f"📦 Paket: <b>{pack['credits']} kredit</b>\n"
+        f"💰 Summa: {pack['price_uzs']:,} so‘m".replace(",", " ")
     )
     for admin_id in ADMIN_IDS:
         try:
@@ -429,7 +585,7 @@ async def handle_receipt_upload(message: Message, state: FSMContext) -> None:
 
     await message.answer(
         "⏳ <b>Chekingiz adminga yuborildi!</b>\n"
-        "Tasdiqlanishi bilan sizga xabar keladi va PRO obuna yoqiladi.",
+        "Tasdiqlanishi bilan hisobingizga kredit qo‘shiladi.",
         reply_markup=main_menu_kb(),
     )
 
@@ -451,49 +607,68 @@ async def cmd_admin(message: Message) -> None:
     await message.answer(
         "🛠 <b>Admin statistika</b>\n\n"
         f"• Jami foydalanuvchilar: <b>{st['total_users']}</b>\n"
-        f"• Faol PRO obunachilar: <b>{st['active_pro']}</b>\n"
+        f"• Umumiy foydalanuvchilar krediti: <b>{st['total_credits_balance']}</b>\n"
         f"• Yaratilgan darslar: <b>{st['total_lessons']}</b>\n"
         f"• Jami tushum: <b>{rev} so‘m</b>\n\n"
         "<b>Buyruqlar:</b>\n"
-        "<code>/givepro USER_ID 30</code> — PRO berish\n"
-        "<code>/takepro USER_ID</code> — PRO ni o‘chirish"
+        "<code>/addcredit USER_ID 500</code> — kredit qo‘shish\n"
+        "<code>/setcredit USER_ID 444</code> — kredit o‘rnatish\n"
+        "<code>/newpromo KOD 300 50</code> — promokod yaratish"
     )
 
 
-@router.message(Command("givepro"))
-async def cmd_givepro(message: Message) -> None:
+@router.message(Command("addcredit"))
+async def cmd_addcredit(message: Message) -> None:
     if message.from_user.id not in ADMIN_IDS:
         return
     parts = (message.text or "").split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        await message.answer("Format: <code>/givepro USER_ID [kun]</code>")
+    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].lstrip("-").isdigit():
+        await message.answer("Format: <code>/addcredit USER_ID MIQDOR</code>")
         return
     uid = int(parts[1])
-    days = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else PRO_DAYS
-    new_end = db.grant_pro(uid, days=days)
-    db.create_payment(uid, 0, "admin_grant", "paid", f"by:{message.from_user.id}")
-    end_str = new_end.astimezone(TASHKENT_TZ).strftime("%d.%m.%Y %H:%M")
-    await message.answer(f"✅ <code>{uid}</code> ga {days} kun PRO berildi ({end_str} gacha).")
-    try:
-        await message.bot.send_message(
-            uid,
-            f"🎉 Sizga admin tomonidan <b>{days} kunlik PRO obuna</b> faollashtirildi ({end_str} gacha)!",
-        )
-    except Exception:
-        pass
+    amt = int(parts[2])
+    new_bal = db.add_credits(uid, amt)
+    await message.answer(f"✅ <code>{uid}</code> ga {amt} kredit qo‘shildi. Yangi balans: <b>{new_bal}</b>.")
+    if amt > 0:
+        try:
+            await message.bot.send_message(
+                uid,
+                f"🎁 Sizga admin tomonidan <b>+{amt} kredit</b> berildi! Yangi balans: <b>{new_bal} kredit</b>.",
+            )
+        except Exception:
+            pass
 
 
-@router.message(Command("takepro"))
-async def cmd_takepro(message: Message) -> None:
+@router.message(Command("setcredit"))
+async def cmd_setcredit(message: Message) -> None:
     if message.from_user.id not in ADMIN_IDS:
         return
     parts = (message.text or "").split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        await message.answer("Format: <code>/takepro USER_ID</code>")
+    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].isdigit():
+        await message.answer("Format: <code>/setcredit USER_ID MIQDOR</code>")
         return
     uid = int(parts[1])
-    db.revoke_pro(uid)
-    await message.answer(f"✅ <code>{uid}</code> ning PRO obunasi o‘chirildi.")
+    amt = int(parts[2])
+    new_bal = db.set_credits(uid, amt)
+    await message.answer(f"✅ <code>{uid}</code> balansi <b>{new_bal} kredit</b> qilib belgilandi.")
+
+
+@router.message(Command("newpromo"))
+async def cmd_newpromo(message: Message) -> None:
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 4 or not parts[2].isdigit() or not parts[3].isdigit():
+        await message.answer("Format: <code>/newpromo KOD KREDIT LIMIT</code>\nMasalan: <code>/newpromo TEXNIKUM 300 50</code>")
+        return
+    code, credits, limit = parts[1].upper(), int(parts[2]), int(parts[3])
+    db.create_promocode(code, credits, limit)
+    await message.answer(
+        f"✅ Promokod yaratildi!\n"
+        f"🎟 Kod: <code>{html.escape(code)}</code>\n"
+        f"💰 Kredit: <b>+{credits}</b> | 👥 Limit: <b>{limit} kishi</b>\n\n"
+        f"Foydalanuvchilar <code>/promo {html.escape(code)}</code> orqali olishi mumkin."
+    )
 
 
 @router.callback_query(F.data.startswith("adm_pay:"))
@@ -512,17 +687,17 @@ async def admin_payment_decision(call: CallbackQuery) -> None:
         return
 
     uid = pay["user_id"]
+    credits = int(pay.get("credits_amount") or 500)
     if decision == "ok":
         db.update_payment_status(pay_id, "paid")
-        new_end = db.grant_pro(uid, days=PRO_DAYS)
-        end_str = new_end.astimezone(TASHKENT_TZ).strftime("%d.%m.%Y %H:%M")
-        await call.answer("PRO yoqildi!")
-        await call.message.edit_caption(caption=(call.message.caption or "") + f"\n\n✅ <b>Tasdiqlandi ({end_str} gacha)</b>")
+        new_bal = db.add_credits(uid, credits)
+        await call.answer("Kreditlar qo‘shildi!")
+        await call.message.edit_caption(caption=(call.message.caption or "") + f"\n\n✅ <b>Tasdiqlandi (+{credits} kredit)</b>")
         try:
             await call.bot.send_message(
                 uid,
                 f"🎉 <b>To‘lovingiz tasdiqlandi!</b>\n"
-                f"💎 PRO obunangiz <b>{end_str}</b> gacha faollashtirildi. Endi 10 listlik ishlanmalarni cheksiz yaratishingiz mumkin!",
+                f"➕ Hisobingizga <b>+{credits} kredit</b> qo‘shildi. Yangi balans: <b>{new_bal} kredit</b>!",
             )
         except Exception:
             pass
@@ -554,12 +729,12 @@ async def start_lesson_wizard(message: Message, state: FSMContext) -> None:
         )
         return
 
-    if not db.is_pro_active(user) and db.remaining_free_credits(user) <= 0:
+    if db.get_credits(user) < COST_SHORT:
         await state.clear()
-        await _send_pro_offer(
+        await _send_buy_credits_menu(
             message,
             user,
-            prefix=f"⚠️ Sizdagi <b>{db.FREE_LIMIT} ta bepul</b> dars ishlanmasi limiti tugadi.\n\n",
+            prefix=f"⚠️ Kreditingiz yetarli emas (kamida <b>{COST_SHORT} kredit</b> kerak).\n\n",
         )
         return
 
@@ -686,41 +861,34 @@ async def wiz_type_cb(call: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(LessonForm.mode)
 
     user = db.get_user(call.from_user.id) or {}
-    pro_active = db.is_pro_active(user)
-    pro_label = "💎 PRO To‘liq (10 listlik + test + chek-list)" if pro_active else "🔒 PRO 10 listlik (Obuna kerak)"
+    bal = db.get_credits(user)
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=pro_label, callback_data="wiz_mode:pro")],
-            [InlineKeyboardButton(text="📚 Standart (~5 list, 1–5-ilovalar)", callback_data="wiz_mode:full")],
-            [InlineKeyboardButton(text="⚡ Qisqa (Faqat Texnologik model va xarita)", callback_data="wiz_mode:short")],
+            [InlineKeyboardButton(text=f"💎 PRO 10 listlik (+test, chek-list) — {COST_PRO} kredit", callback_data="wiz_mode:pro")],
+            [InlineKeyboardButton(text=f"📚 Standart (~5 list, 1–5-ilovalar) — {COST_FULL} kredit", callback_data="wiz_mode:full")],
+            [InlineKeyboardButton(text=f"⚡ Qisqa (Texnologik model va xarita) — {COST_SHORT} kredit", callback_data="wiz_mode:short")],
         ]
     )
-    await call.message.answer("📄 <b>Hujjat hajmini tanlang:</b>", reply_markup=kb)
+    await call.message.answer(
+        f"📄 <b>Hujjat hajmini tanlang</b> (Balansingiz: <b>{bal} kredit</b>):",
+        reply_markup=kb,
+    )
 
 
 @router.callback_query(LessonForm.mode, F.data.startswith("wiz_mode:"))
 async def wiz_mode_cb(call: CallbackQuery, state: FSMContext) -> None:
     mode = call.data.split(":", 1)[1]
+    cost = MODE_COSTS.get(mode, COST_FULL)
     user = db.get_user(call.from_user.id) or {}
-    pro_active = db.is_pro_active(user)
+    bal = db.get_credits(user)
 
-    if mode == "pro" and not pro_active:
-        await call.answer("10 listlik hujjat faqat PRO obunada ochiladi!", show_alert=True)
-        await _send_pro_offer(
+    if bal < cost:
+        await call.answer(f"Kredit yetarli emas ({bal}/{cost})!", show_alert=True)
+        await _send_buy_credits_menu(
             call.message,
             user,
-            prefix="🔒 <b>10 listlik kengaytirilgan dars ishlanmasi</b> faqat PRO obunada ishlaydi.\n\n",
-        )
-        return
-
-    if not pro_active and db.remaining_free_credits(user) <= 0:
-        await call.answer("Bepul limit tugagan!", show_alert=True)
-        await state.clear()
-        await _send_pro_offer(
-            call.message,
-            user,
-            prefix=f"⚠️ Sizdagi <b>{db.FREE_LIMIT} ta bepul</b> limit tugadi.\n\n",
+            prefix=f"⚠️ Bu rejim uchun <b>{cost} kredit</b> kerak (sizda: {bal}).\n\n",
         )
         return
 
@@ -761,10 +929,10 @@ async def _generate_and_send_docx(
     teacher_name: str,
     mode: str,
 ) -> None:
+    cost = MODE_COSTS.get(mode, COST_FULL)
     user = db.get_user(user_id) or {}
-    pro_active = db.is_pro_active(user)
-    if not pro_active and db.remaining_free_credits(user) <= 0:
-        await _send_pro_offer(chat_msg, user, prefix="⚠️ Bepul limit tugadi.\n\n")
+    if db.get_credits(user) < cost:
+        await _send_buy_credits_menu(chat_msg, user, prefix=f"⚠️ Kamida <b>{cost} kredit</b> kerak.\n\n")
         return
 
     label = "10 listlik PRO" if mode == "pro" else ("standart" if mode == "full" else "qisqa")
@@ -809,6 +977,10 @@ async def _generate_and_send_docx(
             images=images,
         )
 
+        if not db.deduct_credits(user_id, cost):
+            await status_msg.edit_text("⚠️ Kreditingiz yetarli emas.")
+            return
+
         lesson_id = db.save_lesson(
             user_id=user_id,
             subject=subject,
@@ -823,16 +995,12 @@ async def _generate_and_send_docx(
             plan_data=plan,
         )
 
-        if not pro_active:
-            db.consume_free_credit(user_id)
-            updated_user = db.get_user(user_id) or {}
-            limit_note = f"\n🎁 Qolgan bepul limit: <b>{db.remaining_free_credits(updated_user)}/{db.FREE_LIMIT}</b>"
-        else:
-            limit_note = "\n💎 <b>PRO rejim (10 listlik format)</b>"
-
+        new_bal = db.get_credits(db.get_user(user_id))
         fname = f"{_safe_filename(topic_title)}.docx"
         kb = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="🔄 Qayta generatsiya qilish", callback_data=f"regen:{lesson_id}")]]
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"🔄 Qayta generatsiya ({cost} kredit)", callback_data=f"regen:{lesson_id}")]
+            ]
         )
         await chat_msg.answer_document(
             document=FSInputFile(tmp_path, filename=fname),
@@ -840,8 +1008,8 @@ async def _generate_and_send_docx(
                 f"✅ <b>Tayyor!</b>\n"
                 f"📘 Fan: {html.escape(subject)}\n"
                 f"🎯 Mavzu: {html.escape(topic_title)}\n"
-                f"👨‍🏫 O‘qituvchi: {html.escape(teacher_name)}"
-                f"{limit_note}"
+                f"👨‍🏫 O‘qituvchi: {html.escape(teacher_name)}\n"
+                f"💸 Yechildi: <b>-{cost} kredit</b> | 💰 Qoldi: <b>{new_bal} kredit</b>"
             ),
             reply_markup=kb,
         )
@@ -850,8 +1018,7 @@ async def _generate_and_send_docx(
     except Exception as e:
         logger.exception("Dars ishlanmasini yaratishda xato:")
         await status_msg.edit_text(
-            f"❌ Xatolik yuz berdi: <code>{html.escape(str(e))}</code>\n"
-            "GEMINI_API_KEY sozlanganini va internet aloqasini tekshiring."
+            f"❌ Xatolik yuz berdi (kredit yechilmadi): <code>{html.escape(str(e))}</code>"
         )
         await chat_msg.answer("Asosiy menyu:", reply_markup=main_menu_kb())
     finally:
@@ -880,7 +1047,10 @@ async def show_my_lessons(message: Message) -> None:
         buttons.append(
             [InlineKeyboardButton(text=f"{prefix} {short}", callback_data=f"dl:{item['id']}")]
         )
-    await message.answer("📚 <b>Oxirgi yaratilgan dars ishlanmalaringiz:</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await message.answer(
+        "📚 <b>Oxirgi yaratilgan dars ishlanmalaringiz</b> <i>(qayta yuklash — 0 kredit)</i>:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
 
 
 @router.callback_query(F.data.startswith("dl:"))
@@ -924,7 +1094,7 @@ async def redownload_lesson(call: CallbackQuery) -> None:
         fname = f"{_safe_filename(item['topic_title'])}.docx"
         await call.message.answer_document(
             document=FSInputFile(tmp_path, filename=fname),
-            caption=f"📄 <b>{html.escape(item['topic_title'])}</b> (arxivdan yuklandi)",
+            caption=f"📄 <b>{html.escape(item['topic_title'])}</b> (arxivdan bepul yuklandi)",
         )
     finally:
         if tmp_path and os.path.exists(tmp_path):
@@ -942,11 +1112,11 @@ async def regenerate_lesson(call: CallbackQuery) -> None:
         await call.answer("Dars topilmadi.", show_alert=True)
         return
 
+    cost = MODE_COSTS.get(item["mode"], COST_FULL)
     user = db.get_user(call.from_user.id) or {}
-    pro_active = db.is_pro_active(user)
-    if not pro_active and db.remaining_free_credits(user) <= 0:
-        await call.answer("Bepul limit tugagan!", show_alert=True)
-        await _send_pro_offer(call.message, user, prefix="⚠️ Qayta generatsiya uchun PRO obuna kerak.\n\n")
+    if db.get_credits(user) < cost:
+        await call.answer(f"Kredit yetarli emas ({cost} kerak)!", show_alert=True)
+        await _send_buy_credits_menu(call.message, user, prefix=f"⚠️ Qayta generatsiya uchun {cost} kredit kerak.\n\n")
         return
 
     await call.answer()
@@ -971,7 +1141,7 @@ async def regenerate_lesson(call: CallbackQuery) -> None:
 #  RENDER WEB SERVER + POLLING
 # ──────────────────────────────────────────
 async def _handle_root(_request):
-    return web.Response(text="📚 AI Teacher Reja Bot — ishlayapti!")
+    return web.Response(text="📚 AI Teacher Reja Bot (Kredit tizimi) — ishlayapti!")
 
 
 async def _handle_health(_request):

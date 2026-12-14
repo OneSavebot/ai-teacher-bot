@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 DB_PATH = os.environ.get("DB_PATH", os.path.join("data", "bot.db"))
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-FREE_LIMIT = int(os.environ.get("FREE_LIMIT", "2"))
+WELCOME_CREDITS = int(os.environ.get("WELCOME_CREDITS", "444"))
 
 
 def _use_pg() -> bool:
@@ -39,7 +39,7 @@ def _now_utc() -> datetime:
 
 
 def init_db() -> None:
-    """Ma'lumotlar bazasi jadvallarini yaratadi (SQLite va PostgreSQL)."""
+    """Ma'lumotlar bazasi jadvallarini yaratadi va kerakli ustunlarni yangilaydi."""
     id_col = "SERIAL PRIMARY KEY" if _use_pg() else "INTEGER PRIMARY KEY AUTOINCREMENT"
     uid_type = "BIGINT" if _use_pg() else "INTEGER"
 
@@ -52,6 +52,9 @@ def init_db() -> None:
                 full_name TEXT NOT NULL DEFAULT '',
                 default_subject TEXT NOT NULL DEFAULT '',
                 default_students INTEGER NOT NULL DEFAULT 16,
+                credits INTEGER NOT NULL DEFAULT {WELCOME_CREDITS},
+                referred_by {uid_type},
+                last_daily_at TEXT NOT NULL DEFAULT '',
                 free_used INTEGER NOT NULL DEFAULT 0,
                 pro_until TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
@@ -83,6 +86,7 @@ def init_db() -> None:
                 id {id_col},
                 user_id {uid_type} NOT NULL,
                 amount_uzs INTEGER NOT NULL,
+                credits_amount INTEGER NOT NULL DEFAULT 0,
                 provider TEXT NOT NULL,
                 status TEXT NOT NULL,
                 external_id TEXT NOT NULL DEFAULT '',
@@ -91,11 +95,36 @@ def init_db() -> None:
             )
             """
         )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS promocodes (
+                code TEXT PRIMARY KEY,
+                credits INTEGER NOT NULL,
+                max_uses INTEGER NOT NULL,
+                used_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        cur.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS promo_redemptions (
+                code TEXT NOT NULL,
+                user_id {uid_type} NOT NULL,
+                redeemed_at TEXT NOT NULL,
+                PRIMARY KEY (code, user_id)
+            )
+            """
+        )
 
-        # Mavjud bazada yangi ustunlar yo'q bo'lsa qo'shish
+        # Eski bazalarni yangi ustunlar bilan moslash
         for alter_sql in (
+            f"ALTER TABLE users ADD COLUMN credits INTEGER NOT NULL DEFAULT {WELCOME_CREDITS}",
+            f"ALTER TABLE users ADD COLUMN referred_by {uid_type}",
+            "ALTER TABLE users ADD COLUMN last_daily_at TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE users ADD COLUMN free_used INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN pro_until TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE payments ADD COLUMN credits_amount INTEGER NOT NULL DEFAULT 0",
         ):
             try:
                 cur.execute(alter_sql)
@@ -118,6 +147,7 @@ def upsert_user(
     full_name: Optional[str] = None,
     default_subject: Optional[str] = None,
     default_students: Optional[int] = None,
+    referred_by: Optional[int] = None,
 ) -> dict:
     existing = get_user(user_id)
     now = _now_utc().isoformat()
@@ -128,8 +158,11 @@ def upsert_user(
             cur.execute(
                 _q(
                     """
-                    INSERT INTO users (user_id, full_name, default_subject, default_students, free_used, pro_until, created_at)
-                    VALUES (?, ?, ?, ?, 0, '', ?)
+                    INSERT INTO users (
+                        user_id, full_name, default_subject, default_students,
+                        credits, referred_by, last_daily_at, free_used, pro_until, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, '', 0, '', ?)
                     """
                 ),
                 (
@@ -137,6 +170,8 @@ def upsert_user(
                     full_name or "",
                     default_subject or "",
                     default_students if default_students is not None else 16,
+                    WELCOME_CREDITS,
+                    referred_by,
                     now,
                 ),
             )
@@ -159,69 +194,155 @@ def upsert_user(
     return get_user(user_id)
 
 
-def parse_pro_until(user: Optional[dict]) -> Optional[datetime]:
-    if not user:
-        return None
-    raw = (user.get("pro_until") or "").strip()
-    if not raw:
-        return None
-    try:
-        dt = datetime.fromisoformat(raw)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt
-    except ValueError:
-        return None
+def get_credits(user: Optional[dict]) -> int:
+    return int((user or {}).get("credits") or 0)
 
 
-def is_pro_active(user: Optional[dict]) -> bool:
-    dt = parse_pro_until(user)
-    return bool(dt and dt > _now_utc())
-
-
-def remaining_free_credits(user: Optional[dict]) -> int:
-    used = int((user or {}).get("free_used") or 0)
-    return max(0, FREE_LIMIT - used)
-
-
-def consume_free_credit(user_id: int) -> None:
+def add_credits(user_id: int, amount: int) -> int:
+    """Foydalanuvchi balansiga kredit qo'shadi va yangi balansni qaytaradi."""
+    if get_user(user_id) is None:
+        upsert_user(user_id)
     with _connect() as conn:
         cur = conn.cursor()
         cur.execute(
-            _q("UPDATE users SET free_used = free_used + 1 WHERE user_id = ?"),
-            (user_id,),
+            _q("UPDATE users SET credits = credits + ? WHERE user_id = ?"),
+            (amount, user_id),
         )
         conn.commit()
+    u = get_user(user_id)
+    return get_credits(u)
 
 
-def grant_pro(user_id: int, days: int = 30) -> datetime:
-    """Foydalanuvchiga PRO obuna beradi yoki mavjud obunani uzaytiradi."""
+def set_credits(user_id: int, amount: int) -> int:
+    if get_user(user_id) is None:
+        upsert_user(user_id)
+    amount = max(0, amount)
+    with _connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            _q("UPDATE users SET credits = ? WHERE user_id = ?"),
+            (amount, user_id),
+        )
+        conn.commit()
+    return amount
+
+
+def deduct_credits(user_id: int, amount: int) -> bool:
+    """Balans yetarli bo'lsa kreditni yechadi, aks holda False qaytaradi."""
+    with _connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            _q("UPDATE users SET credits = credits - ? WHERE user_id = ? AND credits >= ?"),
+            (amount, user_id, amount),
+        )
+        ok = (cur.rowcount or 0) > 0
+        conn.commit()
+    return ok
+
+
+def claim_daily_bonus(user_id: int, bonus_amount: int) -> tuple[bool, int, str]:
+    """
+    24 soatda 1 marta kunlik bonus beradi.
+    Qaytaradi: (berildimi, yangi_balans_yoki_qolgan_daqiqa, xabar)
+    """
     user = get_user(user_id) or upsert_user(user_id)
     now = _now_utc()
-    current_end = parse_pro_until(user)
-    base = current_end if (current_end and current_end > now) else now
-    new_end = base + timedelta(days=days)
+    last_raw = (user.get("last_daily_at") or "").strip()
+    if last_raw:
+        try:
+            last_dt = datetime.fromisoformat(last_raw)
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            next_dt = last_dt + timedelta(hours=24)
+            if now < next_dt:
+                rem_sec = int((next_dt - now).total_seconds())
+                hrs = rem_sec // 3600
+                mins = (rem_sec % 3600) // 60
+                return False, get_credits(user), f"{hrs} soat {mins} daqiqa"
+        except ValueError:
+            pass
 
     with _connect() as conn:
         cur = conn.cursor()
         cur.execute(
-            _q("UPDATE users SET pro_until = ? WHERE user_id = ?"),
-            (new_end.isoformat(), user_id),
+            _q("UPDATE users SET credits = credits + ?, last_daily_at = ? WHERE user_id = ?"),
+            (bonus_amount, now.isoformat(), user_id),
         )
         conn.commit()
-    return new_end
+    new_bal = get_credits(get_user(user_id))
+    return True, new_bal, ""
 
 
-def revoke_pro(user_id: int) -> None:
+def create_promocode(code: str, credits: int, max_uses: int) -> None:
+    clean = code.strip().upper()
+    now = _now_utc().isoformat()
     with _connect() as conn:
         cur = conn.cursor()
-        cur.execute(_q("UPDATE users SET pro_until = '' WHERE user_id = ?"), (user_id,))
+        if _use_pg():
+            cur.execute(
+                """
+                INSERT INTO promocodes (code, credits, max_uses, used_count, created_at)
+                VALUES (%s, %s, %s, 0, %s)
+                ON CONFLICT (code) DO UPDATE SET credits = EXCLUDED.credits, max_uses = EXCLUDED.max_uses, used_count = 0
+                """,
+                (clean, credits, max_uses, now),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO promocodes (code, credits, max_uses, used_count, created_at)
+                VALUES (?, ?, ?, 0, ?)
+                """,
+                (clean, credits, max_uses, now),
+            )
         conn.commit()
+
+
+def redeem_promocode(user_id: int, code: str) -> tuple[bool, str, int]:
+    """Promokodni tekshirib kredit beradi. (ok, message, added_credits)"""
+    clean = code.strip().upper()
+    if not clean:
+        return False, "Promokod bo‘sh bo‘lishi mumkin emas.", 0
+
+    with _connect() as conn:
+        cur = conn.cursor()
+        cur.execute(_q("SELECT * FROM promocodes WHERE code = ?"), (clean,))
+        promo = cur.fetchone()
+        if not promo:
+            return False, "❌ Bunday promokod topilmadi.", 0
+        promo = dict(promo)
+        if int(promo["used_count"]) >= int(promo["max_uses"]):
+            return False, "⚠️ Ushbu promokodning limiti tugagan.", 0
+
+        cur.execute(
+            _q("SELECT 1 FROM promo_redemptions WHERE code = ? AND user_id = ?"),
+            (clean, user_id),
+        )
+        if cur.fetchone():
+            return False, "⚠️ Siz bu promokoddan allaqachon foydalangansiz.", 0
+
+        now = _now_utc().isoformat()
+        credits = int(promo["credits"])
+        cur.execute(
+            _q("INSERT INTO promo_redemptions (code, user_id, redeemed_at) VALUES (?, ?, ?)"),
+            (clean, user_id, now),
+        )
+        cur.execute(
+            _q("UPDATE promocodes SET used_count = used_count + 1 WHERE code = ?"),
+            (clean,),
+        )
+        cur.execute(
+            _q("UPDATE users SET credits = credits + ? WHERE user_id = ?"),
+            (credits, user_id),
+        )
+        conn.commit()
+    return True, f"🎉 Promokod faollashtirildi! <b>+{credits} kredit</b> qo‘shildi.", credits
 
 
 def create_payment(
     user_id: int,
     amount_uzs: int,
+    credits_amount: int,
     provider: str,
     status: str = "pending",
     external_id: str = "",
@@ -233,21 +354,21 @@ def create_payment(
         if _use_pg():
             cur.execute(
                 """
-                INSERT INTO payments (user_id, amount_uzs, provider, status, external_id, created_at, paid_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO payments (user_id, amount_uzs, credits_amount, provider, status, external_id, created_at, paid_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
-                (user_id, amount_uzs, provider, status, external_id, now, paid_at),
+                (user_id, amount_uzs, credits_amount, provider, status, external_id, now, paid_at),
             )
             row = cur.fetchone()
             conn.commit()
             return int(row["id"])
         cur.execute(
             """
-            INSERT INTO payments (user_id, amount_uzs, provider, status, external_id, created_at, paid_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO payments (user_id, amount_uzs, credits_amount, provider, status, external_id, created_at, paid_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (user_id, amount_uzs, provider, status, external_id, now, paid_at),
+            (user_id, amount_uzs, credits_amount, provider, status, external_id, now, paid_at),
         )
         conn.commit()
         return int(cur.lastrowid)
@@ -367,14 +488,12 @@ def get_lesson_by_id(lesson_id: int, user_id: int) -> Optional[dict]:
 
 
 def get_stats() -> dict[str, Any]:
-    now_iso = _now_utc().isoformat()
     with _connect() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) AS cnt FROM users")
-        total_users = int(cur.fetchone()["cnt"])
-
-        cur.execute(_q("SELECT COUNT(*) AS cnt FROM users WHERE pro_until > ?"), (now_iso,))
-        active_pro = int(cur.fetchone()["cnt"])
+        cur.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(credits), 0) AS cr FROM users")
+        u_row = cur.fetchone()
+        total_users = int(u_row["cnt"])
+        total_credits_balance = int(u_row["cr"])
 
         cur.execute("SELECT COUNT(*) AS cnt FROM lessons")
         total_lessons = int(cur.fetchone()["cnt"])
@@ -384,7 +503,7 @@ def get_stats() -> dict[str, Any]:
 
     return {
         "total_users": total_users,
-        "active_pro": active_pro,
+        "total_credits_balance": total_credits_balance,
         "total_lessons": total_lessons,
         "total_revenue": total_revenue,
     }
