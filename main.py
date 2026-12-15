@@ -1462,10 +1462,17 @@ async def main() -> None:
         ).register(app, path="/webhook")
 
     runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
-    logger.info(f"🌐 Web server port {PORT} da ishga tushdi")
+    web_started = False
+    try:
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", PORT)
+        await site.start()
+        web_started = True
+        logger.info(f"🌐 Web server port {PORT} da ishga tushdi")
+    except OSError as e:
+        if use_webhook:
+            raise
+        logger.warning(f"Web server port {PORT} band, polling davom etadi: {e}")
 
     ping_task = asyncio.create_task(_keep_alive_task())
     try:
@@ -1489,7 +1496,8 @@ async def main() -> None:
         await dp.start_polling(bot)
     finally:
         ping_task.cancel()
-        await runner.cleanup()
+        if web_started:
+            await runner.cleanup()
         await bot.session.close()
 
 
