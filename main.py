@@ -1021,9 +1021,16 @@ async def _generate_and_send_docx(
         await chat_msg.answer("Yana dars ishlanmasi yaratish uchun menyudan foydalaning:", reply_markup=main_menu_kb())
     except Exception as e:
         logger.exception("Dars ishlanmasini yaratishda xato:")
-        await status_msg.edit_text(
-            f"❌ Xatolik yuz berdi (kredit yechilmadi): <code>{html.escape(str(e))}</code>"
-        )
+        err_up = str(e).upper()
+        if any(tok in err_up for tok in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")):
+            await status_msg.edit_text(
+                "⏳ <b>AI serverida vaqtinchalik yuklama juda yuqori</b> (kreditingiz yechilmadi).\n"
+                "Iltimos, 10–20 soniyadan keyin qayta urinib ko‘ring."
+            )
+        else:
+            await status_msg.edit_text(
+                f"❌ Xatolik yuz berdi (kreditingiz yechilmadi): <code>{html.escape(str(e)[:300])}</code>"
+            )
         await chat_msg.answer("Asosiy menyu:", reply_markup=main_menu_kb())
     finally:
         if tmp_path and os.path.exists(tmp_path):

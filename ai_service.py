@@ -1,11 +1,20 @@
+import logging
 import os
+import time
 from typing import List, Optional
 
 from google import genai
 from pydantic import BaseModel, Field
 
+logger = logging.getLogger(__name__)
+
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+]
 
 
 class QAStep(BaseModel):
@@ -191,16 +200,38 @@ def generate_lesson_plan(
 
     prompt = _build_prompt(subject, topic_title, lesson_type, duration, students_count, mode)
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": schema,
-            "temperature": 0.4,
-        },
-    )
+    models_to_try = []
+    for m in [GEMINI_MODEL, *FALLBACK_MODELS]:
+        if m and m not in models_to_try:
+            models_to_try.append(m)
 
-    if response.parsed is not None:
-        return response.parsed.model_dump()
-    return schema.model_validate_json(response.text).model_dump()
+    last_err: Optional[Exception] = None
+    for model_name in models_to_try:
+        for attempt in range(1, 3):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config={
+                        "response_mime_type": "application/json",
+                        "response_schema": schema,
+                        "temperature": 0.4,
+                    },
+                )
+                if response.parsed is not None:
+                    return response.parsed.model_dump()
+                return schema.model_validate_json(response.text).model_dump()
+            except Exception as e:
+                last_err = e
+                err_up = str(e).upper()
+                is_transient = any(
+                    tok in err_up
+                    for tok in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "TIMEOUT", "500", "INTERNAL")
+                )
+                logger.warning(f"Gemini {model_name} [{attempt}/2] xato: {e}")
+                if not is_transient:
+                    break
+                if attempt < 2:
+                    time.sleep(2 * attempt)
+
+    raise last_err if last_err else RuntimeError("Gemini javob bermadi")
