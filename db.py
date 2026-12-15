@@ -1,8 +1,9 @@
 import json
 import os
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 DB_PATH = os.environ.get("DB_PATH", os.path.join("data", "bot.db"))
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
@@ -29,6 +30,22 @@ def _connect():
     return conn
 
 
+def _run_db(fn: Callable[[Any], Any], retries: int = 3) -> Any:
+    """Vaqtinchalik ulanish uzilishlarida DB amalini qayta urinadi."""
+    last_err: Optional[Exception] = None
+    for attempt in range(1, retries + 1):
+        try:
+            with _connect() as conn:
+                return fn(conn)
+        except Exception as e:
+            last_err = e
+            if not _use_pg() or attempt >= retries:
+                raise
+            time.sleep(0.8 * attempt)
+    if last_err:
+        raise last_err
+
+
 def _q(sql: str) -> str:
     """SQLite '?' placeholderlarini PostgreSQL uchun '%s' ga moslaydi."""
     return sql.replace("?", "%s") if _use_pg() else sql
@@ -43,7 +60,7 @@ def init_db() -> None:
     id_col = "SERIAL PRIMARY KEY" if _use_pg() else "INTEGER PRIMARY KEY AUTOINCREMENT"
     uid_type = "BIGINT" if _use_pg() else "INTEGER"
 
-    with _connect() as conn:
+    def _op(conn):
         cur = conn.cursor()
         cur.execute(
             f"""
@@ -117,7 +134,6 @@ def init_db() -> None:
             """
         )
 
-        # Eski bazalarni yangi ustunlar bilan moslash
         for alter_sql in (
             f"ALTER TABLE users ADD COLUMN credits INTEGER NOT NULL DEFAULT {WELCOME_CREDITS}",
             f"ALTER TABLE users ADD COLUMN referred_by {uid_type}",
@@ -133,13 +149,17 @@ def init_db() -> None:
                     conn.rollback()
         conn.commit()
 
+    _run_db(_op)
+
 
 def get_user(user_id: int) -> Optional[dict]:
-    with _connect() as conn:
+    def _op(conn):
         cur = conn.cursor()
         cur.execute(_q("SELECT * FROM users WHERE user_id = ?"), (user_id,))
         row = cur.fetchone()
         return dict(row) if row else None
+
+    return _run_db(_op)
 
 
 def upsert_user(
@@ -152,7 +172,7 @@ def upsert_user(
     existing = get_user(user_id)
     now = _now_utc().isoformat()
 
-    with _connect() as conn:
+    def _op(conn):
         cur = conn.cursor()
         if existing is None:
             cur.execute(
@@ -191,6 +211,7 @@ def upsert_user(
             )
         conn.commit()
 
+    _run_db(_op)
     return get_user(user_id)
 
 
@@ -199,37 +220,40 @@ def get_credits(user: Optional[dict]) -> int:
 
 
 def add_credits(user_id: int, amount: int) -> int:
-    """Foydalanuvchi balansiga kredit qo'shadi va yangi balansni qaytaradi."""
     if get_user(user_id) is None:
         upsert_user(user_id)
-    with _connect() as conn:
+
+    def _op(conn):
         cur = conn.cursor()
         cur.execute(
             _q("UPDATE users SET credits = credits + ? WHERE user_id = ?"),
             (amount, user_id),
         )
         conn.commit()
-    u = get_user(user_id)
-    return get_credits(u)
+
+    _run_db(_op)
+    return get_credits(get_user(user_id))
 
 
 def set_credits(user_id: int, amount: int) -> int:
     if get_user(user_id) is None:
         upsert_user(user_id)
     amount = max(0, amount)
-    with _connect() as conn:
+
+    def _op(conn):
         cur = conn.cursor()
         cur.execute(
             _q("UPDATE users SET credits = ? WHERE user_id = ?"),
             (amount, user_id),
         )
         conn.commit()
+
+    _run_db(_op)
     return amount
 
 
 def deduct_credits(user_id: int, amount: int) -> bool:
-    """Balans yetarli bo'lsa kreditni yechadi, aks holda False qaytaradi."""
-    with _connect() as conn:
+    def _op(conn):
         cur = conn.cursor()
         cur.execute(
             _q("UPDATE users SET credits = credits - ? WHERE user_id = ? AND credits >= ?"),
@@ -237,14 +261,12 @@ def deduct_credits(user_id: int, amount: int) -> bool:
         )
         ok = (cur.rowcount or 0) > 0
         conn.commit()
-    return ok
+        return ok
+
+    return _run_db(_op)
 
 
 def claim_daily_bonus(user_id: int, bonus_amount: int) -> tuple[bool, int, str]:
-    """
-    24 soatda 1 marta kunlik bonus beradi.
-    Qaytaradi: (berildimi, yangi_balans_yoki_qolgan_daqiqa, xabar)
-    """
     user = get_user(user_id) or upsert_user(user_id)
     now = _now_utc()
     last_raw = (user.get("last_daily_at") or "").strip()
@@ -256,27 +278,27 @@ def claim_daily_bonus(user_id: int, bonus_amount: int) -> tuple[bool, int, str]:
             next_dt = last_dt + timedelta(hours=24)
             if now < next_dt:
                 rem_sec = int((next_dt - now).total_seconds())
-                hrs = rem_sec // 3600
-                mins = (rem_sec % 3600) // 60
-                return False, get_credits(user), f"{hrs} soat {mins} daqiqa"
+                return False, get_credits(user), f"{rem_sec // 3600} soat {(rem_sec % 3600) // 60} daqiqa"
         except ValueError:
             pass
 
-    with _connect() as conn:
+    def _op(conn):
         cur = conn.cursor()
         cur.execute(
             _q("UPDATE users SET credits = credits + ?, last_daily_at = ? WHERE user_id = ?"),
             (bonus_amount, now.isoformat(), user_id),
         )
         conn.commit()
-    new_bal = get_credits(get_user(user_id))
-    return True, new_bal, ""
+
+    _run_db(_op)
+    return True, get_credits(get_user(user_id)), ""
 
 
 def create_promocode(code: str, credits: int, max_uses: int) -> None:
     clean = code.strip().upper()
     now = _now_utc().isoformat()
-    with _connect() as conn:
+
+    def _op(conn):
         cur = conn.cursor()
         if _use_pg():
             cur.execute(
@@ -297,14 +319,15 @@ def create_promocode(code: str, credits: int, max_uses: int) -> None:
             )
         conn.commit()
 
+    _run_db(_op)
+
 
 def redeem_promocode(user_id: int, code: str) -> tuple[bool, str, int]:
-    """Promokodni tekshirib kredit beradi. (ok, message, added_credits)"""
     clean = code.strip().upper()
     if not clean:
         return False, "Promokod bo‘sh bo‘lishi mumkin emas.", 0
 
-    with _connect() as conn:
+    def _op(conn):
         cur = conn.cursor()
         cur.execute(_q("SELECT * FROM promocodes WHERE code = ?"), (clean,))
         promo = cur.fetchone()
@@ -336,7 +359,9 @@ def redeem_promocode(user_id: int, code: str) -> tuple[bool, str, int]:
             (credits, user_id),
         )
         conn.commit()
-    return True, f"🎉 Promokod faollashtirildi! <b>+{credits} kredit</b> qo‘shildi.", credits
+        return True, f"🎉 Promokod faollashtirildi! <b>+{credits} kredit</b> qo‘shildi.", credits
+
+    return _run_db(_op)
 
 
 def create_payment(
@@ -349,7 +374,8 @@ def create_payment(
 ) -> int:
     now = _now_utc().isoformat()
     paid_at = now if status == "paid" else ""
-    with _connect() as conn:
+
+    def _op(conn):
         cur = conn.cursor()
         if _use_pg():
             cur.execute(
@@ -373,18 +399,23 @@ def create_payment(
         conn.commit()
         return int(cur.lastrowid)
 
+    return _run_db(_op)
+
 
 def get_payment(payment_id: int) -> Optional[dict]:
-    with _connect() as conn:
+    def _op(conn):
         cur = conn.cursor()
         cur.execute(_q("SELECT * FROM payments WHERE id = ?"), (payment_id,))
         row = cur.fetchone()
         return dict(row) if row else None
 
+    return _run_db(_op)
+
 
 def update_payment_status(payment_id: int, status: str, external_id: Optional[str] = None) -> None:
     paid_at = _now_utc().isoformat() if status == "paid" else ""
-    with _connect() as conn:
+
+    def _op(conn):
         cur = conn.cursor()
         if external_id is not None:
             cur.execute(
@@ -397,6 +428,27 @@ def update_payment_status(payment_id: int, status: str, external_id: Optional[st
                 (status, paid_at, payment_id),
             )
         conn.commit()
+
+    _run_db(_op)
+
+
+def get_recent_payments(limit: int = 10) -> list[dict]:
+    def _op(conn):
+        cur = conn.cursor()
+        cur.execute(
+            _q(
+                """
+                SELECT id, user_id, amount_uzs, credits_amount, provider, status, created_at
+                FROM payments
+                ORDER BY id DESC
+                LIMIT ?
+                """
+            ),
+            (limit,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    return _run_db(_op)
 
 
 def save_lesson(
@@ -414,7 +466,8 @@ def save_lesson(
 ) -> int:
     now = _now_utc().isoformat()
     payload = json.dumps(plan_data, ensure_ascii=False)
-    with _connect() as conn:
+
+    def _op(conn):
         cur = conn.cursor()
         if _use_pg():
             cur.execute(
@@ -453,10 +506,16 @@ def save_lesson(
         conn.commit()
         return int(cur.lastrowid)
 
+    return _run_db(_op)
 
-def get_user_lessons(user_id: int, limit: int = 8) -> list[dict]:
-    with _connect() as conn:
+
+def get_user_lessons_page(user_id: int, page: int = 0, page_size: int = 6) -> tuple[list[dict], int]:
+    offset = max(0, page) * page_size
+
+    def _op(conn):
         cur = conn.cursor()
+        cur.execute(_q("SELECT COUNT(*) AS cnt FROM lessons WHERE user_id = ?"), (user_id,))
+        total = int(cur.fetchone()["cnt"])
         cur.execute(
             _q(
                 """
@@ -464,16 +523,18 @@ def get_user_lessons(user_id: int, limit: int = 8) -> list[dict]:
                 FROM lessons
                 WHERE user_id = ?
                 ORDER BY id DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """
             ),
-            (user_id, limit),
+            (user_id, page_size, offset),
         )
-        return [dict(r) for r in cur.fetchall()]
+        return [dict(r) for r in cur.fetchall()], total
+
+    return _run_db(_op)
 
 
 def get_lesson_by_id(lesson_id: int, user_id: int) -> Optional[dict]:
-    with _connect() as conn:
+    def _op(conn):
         cur = conn.cursor()
         cur.execute(
             _q("SELECT * FROM lessons WHERE id = ? AND user_id = ?"),
@@ -486,9 +547,20 @@ def get_lesson_by_id(lesson_id: int, user_id: int) -> Optional[dict]:
         item["plan_data"] = json.loads(item["plan_json"])
         return item
 
+    return _run_db(_op)
+
+
+def get_all_user_ids() -> list[int]:
+    def _op(conn):
+        cur = conn.cursor()
+        cur.execute("SELECT user_id FROM users")
+        return [int(r["user_id"]) for r in cur.fetchall()]
+
+    return _run_db(_op)
+
 
 def get_stats() -> dict[str, Any]:
-    with _connect() as conn:
+    def _op(conn):
         cur = conn.cursor()
         cur.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(credits), 0) AS cr FROM users")
         u_row = cur.fetchone()
@@ -501,9 +573,11 @@ def get_stats() -> dict[str, Any]:
         cur.execute("SELECT COALESCE(SUM(amount_uzs), 0) AS s FROM payments WHERE status = 'paid'")
         total_revenue = int(cur.fetchone()["s"])
 
-    return {
-        "total_users": total_users,
-        "total_credits_balance": total_credits_balance,
-        "total_lessons": total_lessons,
-        "total_revenue": total_revenue,
-    }
+        return {
+            "total_users": total_users,
+            "total_credits_balance": total_credits_balance,
+            "total_lessons": total_lessons,
+            "total_revenue": total_revenue,
+        }
+
+    return _run_db(_op)

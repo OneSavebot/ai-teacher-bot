@@ -72,6 +72,7 @@ MODE_COSTS = {
     "pro": COST_PRO,
 }
 
+ARCHIVE_PAGE_SIZE = 6
 TASHKENT_TZ = timezone(timedelta(hours=5))
 router = Router()
 
@@ -88,7 +89,12 @@ class LessonForm(StatesGroup):
     lesson_date = State()
     topic = State()
     lesson_type = State()
+    students_count = State()
     mode = State()
+
+
+class CloneForm(StatesGroup):
+    waiting_group_date = State()
 
 
 class PaymentForm(StatesGroup):
@@ -97,6 +103,11 @@ class PaymentForm(StatesGroup):
 
 class PromoForm(StatesGroup):
     waiting_code = State()
+
+
+class AdminForm(StatesGroup):
+    waiting_broadcast = State()
+    waiting_promo_spec = State()
 
 
 def main_menu_kb() -> ReplyKeyboardMarkup:
@@ -138,6 +149,18 @@ def _packs_keyboard() -> InlineKeyboardMarkup:
         for pid, p in CREDIT_PACKS.items()
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _mode_keyboard(with_images: bool) -> InlineKeyboardMarkup:
+    img_label = "🖼 Rasmlar: ✅ Yoqilgan" if with_images else "🖼 Rasmlar: ❌ O‘chirilgan"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=img_label, callback_data="wiz_img:toggle")],
+            [InlineKeyboardButton(text=f"💎 PRO 10 listlik (+test, chek-list) — {COST_PRO} kredit", callback_data="wiz_mode:pro")],
+            [InlineKeyboardButton(text=f"📚 Standart (~5 list, 1–5-ilovalar) — {COST_FULL} kredit", callback_data="wiz_mode:full")],
+            [InlineKeyboardButton(text=f"⚡ Qisqa (Texnologik model va xarita) — {COST_SHORT} kredit", callback_data="wiz_mode:short")],
+        ]
+    )
 
 
 async def _send_buy_credits_menu(target_msg: Message, user: dict, prefix: str = "") -> None:
@@ -316,7 +339,7 @@ async def show_help(message: Message) -> None:
         f"1. Har bir yangi foydalanuvchi <b>{db.WELCOME_CREDITS} bepul kredit</b> oladi.\n"
         f"2. Narxlar: ⚡ Qisqa — <b>{COST_SHORT}</b>, 📚 Standart (~5 list) — <b>{COST_FULL}</b>, "
         f"💎 PRO (10 listlik + test + chek-list) — <b>{COST_PRO}</b> kredit.\n"
-        "3. <b>📚 Mening darslarim</b> orqali oldingi tayyor fayllarni <b>bepul (0 kredit)</b> qayta yuklaysiz.\n"
+        "3. <b>📚 Mening darslarim</b> orqali oldingi tayyor fayllarni <b>bepul (0 kredit)</b> qayta yuklaysiz (hatto guruh/sanasini o‘zgartirib ham!).\n"
         f"4. <b>🎁 Bonus & Referal</b> bo‘limidan har kuni +{DAILY_BONUS} kredit va har bir taklif qilingan do‘stingiz uchun +{REFERRAL_BONUS} kredit olishingiz mumkin.",
         reply_markup=main_menu_kb(),
     )
@@ -371,7 +394,7 @@ async def promo_ask_cb(call: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(PromoForm.waiting_code)
 async def promo_redeem_text(message: Message, state: FSMContext) -> None:
-    ok, msg_text, _ = db.redeem_promocode(message.from_user.id, message.text or "")
+    _, msg_text, _ = db.redeem_promocode(message.from_user.id, message.text or "")
     await state.clear()
     user = db.get_user(message.from_user.id) or {}
     await message.answer(
@@ -412,26 +435,13 @@ async def select_pack_cb(call: CallbackQuery) -> None:
 
     rows = []
     if PAYMENT_PROVIDER_TOKEN:
-        rows.append([
-            InlineKeyboardButton(
-                text="💳 Payme / Click (Avtomatik to‘lov)",
-                callback_data=f"pay_inv:{pack_id}",
-            )
-        ])
+        is_test = ":TEST:" in PAYMENT_PROVIDER_TOKEN
+        btn_txt = "🧪 Click TEST (Sinov to‘lovi)" if is_test else "💳 Payme / Click (Avtomatik to‘lov)"
+        rows.append([InlineKeyboardButton(text=btn_txt, callback_data=f"pay_inv:{pack_id}")])
     if CARD_NUMBER:
-        rows.append([
-            InlineKeyboardButton(
-                text="💳 Karta orqali chek yuborish",
-                callback_data=f"pay_card:{pack_id}",
-            )
-        ])
+        rows.append([InlineKeyboardButton(text="💳 Karta orqali chek yuborish", callback_data=f"pay_card:{pack_id}")])
     if not rows:
-        rows.append([
-            InlineKeyboardButton(
-                text="ℹ️ To‘lov ma’lumoti",
-                callback_data="pay_none",
-            )
-        ])
+        rows.append([InlineKeyboardButton(text="ℹ️ To‘lov ma’lumoti", callback_data="pay_none")])
 
     price_str = f"{pack['price_uzs']:,}".replace(",", " ")
     await call.message.answer(
@@ -603,11 +613,19 @@ async def handle_receipt_invalid(message: Message) -> None:
 #  ADMIN PANEL
 # ──────────────────────────────────────────
 @router.message(Command("admin"))
-async def cmd_admin(message: Message) -> None:
+async def cmd_admin(message: Message, state: FSMContext) -> None:
     if message.from_user.id not in ADMIN_IDS:
         return
+    await state.clear()
     st = db.get_stats()
     rev = f"{st['total_revenue']:,}".replace(",", " ")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📢 Hammaga xabar yuborish", callback_data="adm:broadcast")],
+            [InlineKeyboardButton(text="💳 Oxirgi to‘lovlar", callback_data="adm:payments")],
+            [InlineKeyboardButton(text="🎟 Promokod yaratish", callback_data="adm:promo")],
+        ]
+    )
     await message.answer(
         "🛠 <b>Admin statistika</b>\n\n"
         f"• Jami foydalanuvchilar: <b>{st['total_users']}</b>\n"
@@ -617,7 +635,100 @@ async def cmd_admin(message: Message) -> None:
         "<b>Buyruqlar:</b>\n"
         "<code>/addcredit USER_ID 500</code> — kredit qo‘shish\n"
         "<code>/setcredit USER_ID 444</code> — kredit o‘rnatish\n"
-        "<code>/newpromo KOD 300 50</code> — promokod yaratish"
+        "<code>/newpromo KOD 300 50</code> — promokod yaratish",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data == "adm:broadcast")
+async def adm_broadcast_cb(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Ruxsat yo‘q.", show_alert=True)
+        return
+    await call.answer()
+    await state.set_state(AdminForm.waiting_broadcast)
+    await call.message.answer(
+        "📢 Barcha foydalanuvchilarga yuboriladigan xabar matnini yozing (yoki `❌ Bekor qilish`):",
+        reply_markup=cancel_kb(),
+    )
+
+
+@router.message(AdminForm.waiting_broadcast)
+async def adm_broadcast_send(message: Message, state: FSMContext) -> None:
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("Matnli xabar yuboring:")
+        return
+    await state.clear()
+    uids = db.get_all_user_ids()
+    status_msg = await message.answer(f"⏳ {len(uids)} ta foydalanuvchiga yuborilmoqda...")
+    ok_cnt, fail_cnt = 0, 0
+    for uid in uids:
+        try:
+            await message.bot.send_message(uid, text)
+            ok_cnt += 1
+        except Exception:
+            fail_cnt += 1
+        await asyncio.sleep(0.05)
+    await status_msg.edit_text(
+        f"✅ Xabar yuborish yakunlandi!\n• Yetkazildi: <b>{ok_cnt}</b>\n• Yetmadi: <b>{fail_cnt}</b>"
+    )
+    await message.answer("Asosiy menyu:", reply_markup=main_menu_kb())
+
+
+@router.callback_query(F.data == "adm:payments")
+async def adm_payments_cb(call: CallbackQuery) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Ruxsat yo‘q.", show_alert=True)
+        return
+    await call.answer()
+    rows = db.get_recent_payments(10)
+    if not rows:
+        await call.message.answer("Hozircha to‘lovlar yo‘q.")
+        return
+    lines = ["💳 <b>Oxirgi 10 ta to‘lov:</b>\n"]
+    for p in rows:
+        amt = f"{p['amount_uzs']:,}".replace(",", " ")
+        lines.append(
+            f"#{p['id']} | <code>{p['user_id']}</code> | {amt} so‘m (+{p['credits_amount']}) | <b>{p['status']}</b>"
+        )
+    await call.message.answer("\n".join(lines))
+
+
+@router.callback_query(F.data == "adm:promo")
+async def adm_promo_cb(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Ruxsat yo‘q.", show_alert=True)
+        return
+    await call.answer()
+    await state.set_state(AdminForm.waiting_promo_spec)
+    await call.message.answer(
+        "🎟 Promokod ma’lumotini quyidagi formatda yozing:\n"
+        "<code>KOD KREDIT LIMIT</code>\n"
+        "<i>(Masalan: <code>TEXNIKUM 300 50</code>)</i>",
+        reply_markup=cancel_kb(),
+    )
+
+
+@router.message(AdminForm.waiting_promo_spec)
+async def adm_promo_save(message: Message, state: FSMContext) -> None:
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].isdigit():
+        await message.answer("Format: <code>KOD KREDIT LIMIT</code> (masalan: <code>TEXNIKUM 300 50</code>):")
+        return
+    await state.clear()
+    code, credits, limit = parts[0].upper(), int(parts[1]), int(parts[2])
+    db.create_promocode(code, credits, limit)
+    await message.answer(
+        f"✅ Promokod yaratildi!\n"
+        f"🎟 Kod: <code>{html.escape(code)}</code>\n"
+        f"💰 Kredit: <b>+{credits}</b> | 👥 Limit: <b>{limit} kishi</b>\n\n"
+        f"Foydalanuvchilar <code>/promo {html.escape(code)}</code> orqali olishi mumkin.",
+        reply_markup=main_menu_kb(),
     )
 
 
@@ -753,7 +864,7 @@ async def start_lesson_wizard(message: Message, state: FSMContext) -> None:
         if def_subj
         else None
     )
-    await message.answer("1/5. 📘 <b>Fan nomini kiriting:</b>", reply_markup=cancel_kb())
+    await message.answer("1/6. 📘 <b>Fan nomini kiriting:</b>", reply_markup=cancel_kb())
     if kb:
         await message.answer("Yoki saqlangan fanni tanlang:", reply_markup=kb)
 
@@ -785,7 +896,7 @@ async def _ask_group(msg: Message, state: FSMContext) -> None:
     kb = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="⏭ Bo‘sh qoldirish", callback_data="wiz_grp:skip")]]
     )
-    await msg.answer("2/5. 👥 <b>Guruh nomini kiriting</b> (masalan: <code>21-24</code>):", reply_markup=kb)
+    await msg.answer("2/6. 👥 <b>Guruh nomini kiriting</b> (masalan: <code>21-24</code>):", reply_markup=kb)
 
 
 @router.callback_query(LessonForm.group_name, F.data == "wiz_grp:skip")
@@ -810,7 +921,7 @@ async def _ask_date(msg: Message, state: FSMContext) -> None:
             [InlineKeyboardButton(text="⏭ Bo‘sh qoldirish", callback_data="wiz_date:skip")],
         ]
     )
-    await msg.answer("3/5. 🗓 <b>Dars sanasini kiriting</b> (yoki tugmani tanlang):", reply_markup=kb)
+    await msg.answer("3/6. 🗓 <b>Dars sanasini kiriting</b> (yoki tugmani tanlang):", reply_markup=kb)
 
 
 @router.callback_query(LessonForm.lesson_date, F.data.startswith("wiz_date:"))
@@ -830,7 +941,7 @@ async def wiz_date_text(message: Message, state: FSMContext) -> None:
 async def _ask_topic(msg: Message, state: FSMContext) -> None:
     await state.set_state(LessonForm.topic)
     await msg.answer(
-        "4/5. 🎯 <b>Mavzu raqami va nomini kiriting</b>\n"
+        "4/6. 🎯 <b>Mavzu raqami va nomini kiriting</b>\n"
         "<i>(Masalan: <code>5. Savdo do‘konlarida tovarni sotish</code>)</i>:",
         reply_markup=cancel_kb(),
     )
@@ -853,7 +964,7 @@ async def wiz_topic_text(message: Message, state: FSMContext) -> None:
             [InlineKeyboardButton(text="⏱ 40 daqiqalik (1 soat / Nazariy-amaliy)", callback_data="wiz_type:Nazariy-amaliy mashg‘ulot|1 soat (40 min)")],
         ]
     )
-    await message.answer("5/5. ⚙️ <b>Mashg‘ulot turi va vaqtini tanlang:</b>", reply_markup=kb)
+    await message.answer("5/6. ⚙️ <b>Mashg‘ulot turi va vaqtini tanlang:</b>", reply_markup=kb)
 
 
 @router.callback_query(LessonForm.lesson_type, F.data.startswith("wiz_type:"))
@@ -862,22 +973,57 @@ async def wiz_type_cb(call: CallbackQuery, state: FSMContext) -> None:
     ltype, duration = payload.split("|", 1)
     await call.answer()
     await state.update_data(lesson_type=ltype, duration=duration)
-    await state.set_state(LessonForm.mode)
+    await state.set_state(LessonForm.students_count)
 
     user = db.get_user(call.from_user.id) or {}
-    bal = db.get_credits(user)
-
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"💎 PRO 10 listlik (+test, chek-list) — {COST_PRO} kredit", callback_data="wiz_mode:pro")],
-            [InlineKeyboardButton(text=f"📚 Standart (~5 list, 1–5-ilovalar) — {COST_FULL} kredit", callback_data="wiz_mode:full")],
-            [InlineKeyboardButton(text=f"⚡ Qisqa (Texnologik model va xarita) — {COST_SHORT} kredit", callback_data="wiz_mode:short")],
-        ]
-    )
+    def_cnt = int(user.get("default_students") or 16)
+    choices = sorted({def_cnt, 16, 20, 24, 30})
+    row_btns = [InlineKeyboardButton(text=str(c), callback_data=f"wiz_stud:{c}") for c in choices]
+    kb = InlineKeyboardMarkup(inline_keyboard=[row_btns])
     await call.message.answer(
-        f"📄 <b>Hujjat hajmini tanlang</b> (Balansingiz: <b>{bal} kredit</b>):",
+        "6/6. 👥 <b>Talabalar sonini tanlang</b> (yoki raqam yozib yuboring):",
         reply_markup=kb,
     )
+
+
+@router.callback_query(LessonForm.students_count, F.data.startswith("wiz_stud:"))
+async def wiz_students_cb(call: CallbackQuery, state: FSMContext) -> None:
+    cnt = int(call.data.split(":", 1)[1])
+    await call.answer()
+    await state.update_data(students_count=cnt, with_images=True)
+    await _ask_mode(call.message, call.from_user.id, state, with_images=True)
+
+
+@router.message(LessonForm.students_count)
+async def wiz_students_text(message: Message, state: FSMContext) -> None:
+    try:
+        cnt = int((message.text or "").strip())
+        if not 1 <= cnt <= 200:
+            raise ValueError
+    except ValueError:
+        await message.answer("1 dan 200 gacha butun son kiriting (masalan: <code>24</code>):")
+        return
+    await state.update_data(students_count=cnt, with_images=True)
+    await _ask_mode(message, message.from_user.id, state, with_images=True)
+
+
+async def _ask_mode(msg: Message, user_id: int, state: FSMContext, with_images: bool) -> None:
+    await state.set_state(LessonForm.mode)
+    user = db.get_user(user_id) or {}
+    bal = db.get_credits(user)
+    await msg.answer(
+        f"📄 <b>Hujjat hajmini tanlang</b> (Balansingiz: <b>{bal} kredit</b>):",
+        reply_markup=_mode_keyboard(with_images),
+    )
+
+
+@router.callback_query(LessonForm.mode, F.data == "wiz_img:toggle")
+async def wiz_toggle_images(call: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    new_val = not bool(data.get("with_images", True))
+    await state.update_data(with_images=new_val)
+    await call.answer("Rasmlar yoqildi" if new_val else "Rasmlar o‘chirildi")
+    await call.message.edit_reply_markup(reply_markup=_mode_keyboard(new_val))
 
 
 @router.callback_query(LessonForm.mode, F.data.startswith("wiz_mode:"))
@@ -901,7 +1047,8 @@ async def wiz_mode_cb(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
 
     teacher_name = user.get("full_name") or call.from_user.full_name or "O‘qituvchi"
-    students_count = int(user.get("default_students") or 16)
+    students_count = int(data.get("students_count") or user.get("default_students") or 16)
+    with_images = bool(data.get("with_images", True))
 
     await _generate_and_send_docx(
         chat_msg=call.message,
@@ -916,6 +1063,7 @@ async def wiz_mode_cb(call: CallbackQuery, state: FSMContext) -> None:
         students_count=students_count,
         teacher_name=teacher_name,
         mode=mode,
+        with_images=with_images,
     )
 
 
@@ -932,6 +1080,7 @@ async def _generate_and_send_docx(
     students_count: int,
     teacher_name: str,
     mode: str,
+    with_images: bool = True,
 ) -> None:
     cost = MODE_COSTS.get(mode, COST_FULL)
     user = db.get_user(user_id) or {}
@@ -954,7 +1103,7 @@ async def _generate_and_send_docx(
         )
 
         images = []
-        if mode in ("full", "pro"):
+        if with_images and mode in ("full", "pro"):
             await status_msg.edit_text("🖼 Mavzuga mos rasmlar qidirilmoqda (Wikimedia Commons)...")
             queries = plan.get("image_search_queries") or [topic_title]
             img_count = 4 if mode == "pro" else 2
@@ -1041,40 +1190,96 @@ async def _generate_and_send_docx(
 
 
 # ──────────────────────────────────────────
-#  MENING DARSLARIM & QAYTA GENERATSIYA
+#  MENING DARSLARIM (SAHIFALASH + CLONE)
 # ──────────────────────────────────────────
-@router.message(F.text == "📚 Mening darslarim")
-async def show_my_lessons(message: Message) -> None:
-    lessons = db.get_user_lessons(message.from_user.id, limit=8)
-    if not lessons:
-        await message.answer("Hozircha saqlangan dars ishlanmalari yo‘q.", reply_markup=main_menu_kb())
-        return
-
+def _build_archive_markup(items: list[dict], page: int, total: int) -> InlineKeyboardMarkup:
     buttons = []
-    for item in lessons:
+    for item in items:
         prefix = "💎" if item["mode"] == "pro" else ("📚" if item["mode"] == "full" else "⚡")
         title = item["topic_title"]
-        short = (title[:34] + "…") if len(title) > 35 else title
-        buttons.append(
-            [InlineKeyboardButton(text=f"{prefix} {short}", callback_data=f"dl:{item['id']}")]
-        )
+        short = (title[:32] + "…") if len(title) > 33 else title
+        buttons.append([InlineKeyboardButton(text=f"{prefix} {short}", callback_data=f"arch_view:{item['id']}:{page}")])
+
+    total_pages = max(1, (total + ARCHIVE_PAGE_SIZE - 1) // ARCHIVE_PAGE_SIZE)
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"arch_page:{page - 1}"))
+    nav.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
+    if (page + 1) * ARCHIVE_PAGE_SIZE < total:
+        nav.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"arch_page:{page + 1}"))
+    if total_pages > 1:
+        buttons.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+@router.message(F.text == "📚 Mening darslarim")
+async def show_my_lessons(message: Message) -> None:
+    items, total = db.get_user_lessons_page(message.from_user.id, page=0, page_size=ARCHIVE_PAGE_SIZE)
+    if not items:
+        await message.answer("Hozircha saqlangan dars ishlanmalari yo‘q.", reply_markup=main_menu_kb())
+        return
     await message.answer(
-        "📚 <b>Oxirgi yaratilgan dars ishlanmalaringiz</b> <i>(qayta yuklash — 0 kredit)</i>:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        f"📚 <b>Yaratilgan dars ishlanmalaringiz ({total} ta)</b> <i>(qayta yuklash — 0 kredit)</i>:",
+        reply_markup=_build_archive_markup(items, 0, total),
     )
 
 
-@router.callback_query(F.data.startswith("dl:"))
-async def redownload_lesson(call: CallbackQuery) -> None:
-    lesson_id = int(call.data.split(":", 1)[1])
+@router.callback_query(F.data == "noop")
+async def noop_cb(call: CallbackQuery) -> None:
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("arch_page:"))
+async def archive_page_cb(call: CallbackQuery) -> None:
+    page = int(call.data.split(":", 1)[1])
+    items, total = db.get_user_lessons_page(call.from_user.id, page=page, page_size=ARCHIVE_PAGE_SIZE)
+    await call.answer()
+    if not items:
+        await call.message.edit_text("Darslar topilmadi.")
+        return
+    await call.message.edit_text(
+        f"📚 <b>Yaratilgan dars ishlanmalaringiz ({total} ta)</b> <i>(qayta yuklash — 0 kredit)</i>:",
+        reply_markup=_build_archive_markup(items, page, total),
+    )
+
+
+@router.callback_query(F.data.startswith("arch_view:"))
+async def archive_view_cb(call: CallbackQuery) -> None:
+    _, lid_str, page_str = call.data.split(":", 2)
+    lesson_id, page = int(lid_str), int(page_str)
     item = db.get_lesson_by_id(lesson_id, call.from_user.id)
     if not item:
         await call.answer("Dars topilmadi.", show_alert=True)
         return
-    await call.answer("Fayl tayyorlanmoqda...")
+    await call.answer()
 
-    user = db.get_user(call.from_user.id) or {}
-    teacher_name = user.get("full_name") or "O‘qituvchi"
+    cost = MODE_COSTS.get(item["mode"], COST_FULL)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📥 Yuklab olish (0 kredit)", callback_data=f"dl:{lesson_id}")],
+            [InlineKeyboardButton(text="✏️ Guruh/Sana o‘zgartirib yuklash (0 kredit)", callback_data=f"clone:{lesson_id}")],
+            [InlineKeyboardButton(text=f"🔄 Qayta generatsiya ({cost} kredit)", callback_data=f"regen:{lesson_id}")],
+            [InlineKeyboardButton(text="🔙 Ro‘yxatga qaytish", callback_data=f"arch_page:{page}")],
+        ]
+    )
+    await call.message.edit_text(
+        f"📄 <b>{html.escape(item['topic_title'])}</b>\n\n"
+        f"• <b>Fan:</b> {html.escape(item['subject'])}\n"
+        f"• <b>Guruh:</b> {html.escape(item['group_name'] or 'bo‘sh')}\n"
+        f"• <b>Sana:</b> {html.escape(item['lesson_date'] or 'bo‘sh')}\n"
+        f"• <b>Talabalar:</b> {item['students_count']}\n"
+        f"• <b>Rejim:</b> {item['mode'].upper()}",
+        reply_markup=kb,
+    )
+
+
+async def _send_cached_lesson(
+    target_msg: Message,
+    item: dict,
+    teacher_name: str,
+    group_override: str | None = None,
+    date_override: str | None = None,
+) -> None:
     plan = item["plan_data"]
     images = []
     if item["mode"] in ("full", "pro"):
@@ -1090,8 +1295,8 @@ async def redownload_lesson(call: CallbackQuery) -> None:
             build_lesson_docx,
             output_path=tmp_path,
             subject=item["subject"],
-            group_name=item["group_name"],
-            lesson_date=item["lesson_date"],
+            group_name=item["group_name"] if group_override is None else group_override,
+            lesson_date=item["lesson_date"] if date_override is None else date_override,
             topic_num=item["topic_num"],
             topic_title=item["topic_title"],
             lesson_type=item["lesson_type"],
@@ -1103,9 +1308,10 @@ async def redownload_lesson(call: CallbackQuery) -> None:
             images=images,
         )
         fname = f"{_safe_filename(item['topic_title'])}.docx"
-        await call.message.answer_document(
+        await target_msg.answer_document(
             document=FSInputFile(tmp_path, filename=fname),
-            caption=f"📄 <b>{html.escape(item['topic_title'])}</b> (arxivdan bepul yuklandi)",
+            caption=f"📄 <b>{html.escape(item['topic_title'])}</b> (0 kredit)",
+            reply_markup=main_menu_kb(),
         )
     finally:
         if tmp_path and os.path.exists(tmp_path):
@@ -1113,6 +1319,59 @@ async def redownload_lesson(call: CallbackQuery) -> None:
                 os.remove(tmp_path)
             except OSError:
                 pass
+
+
+@router.callback_query(F.data.startswith("dl:"))
+async def redownload_lesson(call: CallbackQuery) -> None:
+    lesson_id = int(call.data.split(":", 1)[1])
+    item = db.get_lesson_by_id(lesson_id, call.from_user.id)
+    if not item:
+        await call.answer("Dars topilmadi.", show_alert=True)
+        return
+    await call.answer("Fayl tayyorlanmoqda...")
+    user = db.get_user(call.from_user.id) or {}
+    teacher_name = user.get("full_name") or "O‘qituvchi"
+    await _send_cached_lesson(call.message, item, teacher_name)
+
+
+@router.callback_query(F.data.startswith("clone:"))
+async def clone_lesson_start(call: CallbackQuery, state: FSMContext) -> None:
+    lesson_id = int(call.data.split(":", 1)[1])
+    item = db.get_lesson_by_id(lesson_id, call.from_user.id)
+    if not item:
+        await call.answer("Dars topilmadi.", show_alert=True)
+        return
+    await call.answer()
+    await state.set_state(CloneForm.waiting_group_date)
+    await state.update_data(lesson_id=lesson_id)
+    await call.message.answer(
+        "✏️ Yangi <b>Guruh va Sana</b> ni vergul bilan yozing:\n"
+        "<i>(Masalan: <code>25-24, 16.12.2026</code> yoki faqat guruh nomi <code>25-24</code>)</i>:",
+        reply_markup=cancel_kb(),
+    )
+
+
+@router.message(CloneForm.waiting_group_date)
+async def clone_lesson_finish(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    await state.clear()
+    item = db.get_lesson_by_id(int(data["lesson_id"]), message.from_user.id)
+    if not item:
+        await message.answer("Dars topilmadi.", reply_markup=main_menu_kb())
+        return
+
+    raw = (message.text or "").strip()
+    if "," in raw:
+        grp, dt = [x.strip() for x in raw.split(",", 1)]
+    else:
+        grp = raw
+        dt = datetime.now(TASHKENT_TZ).strftime("%d.%m.%Y")
+
+    status = await message.answer("📄 Yangi guruh/sana bilan fayl tayyorlanmoqda...")
+    user = db.get_user(message.from_user.id) or {}
+    teacher_name = user.get("full_name") or "O‘qituvchi"
+    await _send_cached_lesson(message, item, teacher_name, group_override=grp, date_override=dt)
+    await status.delete()
 
 
 @router.callback_query(F.data.startswith("regen:"))
